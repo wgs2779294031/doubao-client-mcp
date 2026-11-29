@@ -18,6 +18,8 @@
 - Windows 10/11（当前唯一验证过的平台）
 - Python 3.10+，`pip install -r requirements.txt`
 - 豆包桌面客户端，需带 `--remote-debugging-port=9222` 启动
+- 代码位置：实现都在 `doubao_client_mcp/`（`server.py` 是 MCP 服务端，`cdp_client.py` 是 CDP 客户端）；
+  根目录的 `server.py`、`cdp_client.py` 只是兼容入口，改代码请改包内的文件
 - 调试时建议直接用命令行跑，不要每次都配 MCP 客户端：
 
 ```bash

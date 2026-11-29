@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "doubao-client-mcp"
+version = "1.0.1"
+description = "MCP server for the Doubao desktop client on Windows: ask questions, let it read local files, use its online search (unofficial)"
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "MIT" }
+authors = [{ name = "wgs2779294031" }]
+keywords = [
+  "mcp",
+  "mcp-server",
+  "model-context-protocol",
+  "doubao",
+  "cdp",
+  "chrome-devtools-protocol",
+  "windows",
+  "ai-agent",
+  "automation",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Win32 (MS Windows)",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Python :: 3",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+]
+dependencies = [
+  "requests>=2.25.0",
+  "websocket-client>=1.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/wgs2779294031/doubao-client-mcp"
+Repository = "https://github.com/wgs2779294031/doubao-client-mcp"
+Issues = "https://github.com/wgs2779294031/doubao-client-mcp/issues"
+Changelog = "https://github.com/wgs2779294031/doubao-client-mcp/releases"
+
+[project.scripts]
+doubao-client-mcp = "doubao_client_mcp.server:cli"
+
+[tool.setuptools.packages.find]
+include = ["doubao_client_mcp*"]

@@ -213,8 +213,12 @@ Input.dispatchKeyEvent(key='Enter')
 
 ```
 .
-├─ server.py              MCP 服务端（手写 JSON-RPC over stdio，零依赖）
-├─ cdp_client.py          CDP 客户端
+├─ doubao_client_mcp/     Python 包（pip 安装的就是它）
+│  ├─ server.py           MCP 服务端（手写 JSON-RPC over stdio）
+│  └─ cdp_client.py       CDP 客户端
+├─ server.py              兼容入口（旧 mcp 配置里的路径仍可用）
+├─ cdp_client.py          兼容入口
+├─ pyproject.toml         打包配置（PyPI: doubao-client-mcp）
 ├─ install.py             一键安装 + 自检
 ├─ audit.py               发布前脱敏审计（通用模式，不含个人信息）
 ├─ audit.words.local.txt  本机自定义敏感词（不入库，.gitignore 已排除）

@@ -4,6 +4,8 @@ __pycache__/
 *.egg-info/
 .venv/
 venv/
+build/
+dist/
 
 # 本机配置（install.py 生成，路径因机器而异）
 mcp.local.json
