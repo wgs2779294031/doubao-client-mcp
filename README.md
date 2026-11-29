@@ -58,7 +58,7 @@ python install.py
 - **或**手动启动：`"...\Doubao.exe" --remote-debugging-port=9222`
 
 > 不需要 `--remote-allow-origins=*`：连接时显式 `suppress_origin=True`，握手不带 `Origin` 头，
-> 而 Chromium 只校验带该头的连接。实测豆包内核 147 会拒绕 `http://127.0.0.1:9222`
+> 而 Chromium 只校验带该头的连接。实测豆包内核 147 会拒绝 `http://127.0.0.1:9222`
 > 这个自身 origin（403），但放行不带 Origin 的连接。去掉参数后，浏览器里的网页
 > 无法反过来驱动你的客户端（见「安全边界」）。
 
