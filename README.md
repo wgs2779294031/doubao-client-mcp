@@ -1,2 +1,249 @@
-# doubao-client-mcp
-把豆包桌面客户端封装成 MCP 工具：联网检索、读写本机文件、图片视频生成，供任意智能体调用（Windows / CDP，非官方）
+# 调用豆包工具 · doubao-client-mcp
+
+> 把豆包桌面客户端封装成 MCP 工具，让任意智能体可以编程调用它——**包括让它读你本机的文件**。
+
+> **状态（2026-11-29）**：可用、欢迎 PR。官方 CLI（`@bytedance/doubao-cli`）目前只对团队/企业
+> 订阅开放，个人账号仍需要本项目这类方案。非官方项目，与字节跳动无关。
+
+## 这个项目做什么
+
+豆包桌面客户端能联网检索、读写文件、生成图片视频、操作浏览器和桌面软件。
+但这些能力只有你手动点界面时才可用。
+
+本项目通过 CDP（Chrome DevTools Protocol）控制客户端，把它封装成 MCP 工具：
+
+```python
+doubao_ask(question)                  # 普通提问
+doubao_ask_file(question, path)       # 传本地路径，豆包自己去读
+doubao_status()                       # 检查可用性
+doubao_launch()                       # 启动客户端
+```
+
+外部智能体只要支持 MCP，就能调豆包干活。
+
+## 与官方 CLI 的对照（2026-11-29）
+
+官方 CLI（`@bytedance/doubao-cli`，Beta）已具备的能力：
+
+| 能力 | 官方 CLI | 本项目 |
+|---|---|---|
+| 本地文件读写 | ✅ | ✅（已实测读桌面目录） |
+| 子 Agent 并行 | ✅ OrganizerAgent | ❌ |
+| 定时任务 | ✅ cron scheduler | ❌ |
+| AGENTS.md 项目约定 | ✅ | ❌ |
+| 会话恢复 /resume | ✅ | ❌ |
+| 权限策略 /permissions | ✅ | ❌ |
+| 稳定性 | 高（官方维护） | 中（依赖界面结构） |
+| 单次延迟 | 秒级 | 10 秒起，复杂任务数分钟 |
+| **账号门槛** | **仅团队/企业订阅** | **免费账号即可** |
+
+个人免费账号目前只能靠社区方案（本项目是其中之一）；团队/企业订阅用户建议直接用官方 CLI。
+
+## 快速开始
+
+```bash
+# 1. 安装依赖
+pip install -r requirements.txt
+
+# 2. 一键安装 + 自检
+python install.py
+```
+
+`install.py` 会检查依赖、找豆包客户端、生成 `mcp.local.json`、验证 CDP 连接。
+
+**如果第 5 步提示 CDP 未开启**，需要让豆包带调试端口启动：
+
+- **推荐**：右键桌面豆包图标 → 属性 → 「目标」框末尾加一个空格和
+  `--remote-debugging-port=9222`
+- **或**手动启动：`"...\Doubao.exe" --remote-debugging-port=9222`
+
+> 不需要 `--remote-allow-origins=*`：连接时显式 `suppress_origin=True`，握手不带 `Origin` 头，
+> 而 Chromium 只校验带该头的连接。实测豆包内核 147 会拒绕 `http://127.0.0.1:9222`
+> 这个自身 origin（403），但放行不带 Origin 的连接。去掉参数后，浏览器里的网页
+> 无法反过来驱动你的客户端（见「安全边界」）。
+
+⚠️ **如果豆包已在运行，必须先完全退出再启动**（Chromium 单实例限制）。
+
+## 接入 MCP
+
+`install.py` 生成的 `mcp.local.json`：
+
+```json
+{
+  "mcpServers": {
+    "doubao-client": {
+      "type": "stdio",
+      "command": "<你的 python 路径>",
+      "args": ["<本项目路径>/server.py"],
+      "cwd": "<本项目路径>"
+    }
+  }
+}
+```
+
+合并到你所用智能体的 MCP 配置里即可。
+
+⚠️ **接入方必须放宽超时**：本服务是同步阻塞实现——`tools/call` 执行期间不处理其他请求。
+`doubao_ask` 常见 10–30 秒，`doubao_ask_file` 实测 3–5 分钟。多数 MCP 客户端默认 60 秒
+请求超时，不改配置会先判失败。把超时设到 600 秒以上，或改用命令行模式异步跑。
+
+## 安全边界
+
+- CDP 端口只绑 `127.0.0.1`，外网访问不到；但**本机任何程序连上都能读对话、发消息**。
+- 启动参数**不要**加 `--remote-allow-origins=*`。本项目连接时 `suppress_origin=True`，
+  握手不带 `Origin`；Chromium 的校验只作用于带 `Origin` 的连接。
+- 实测（2026-11-29，豆包内核 147.0.7727.149）：带 `Origin: http://127.0.0.1:9222`
+  会被 403 拒绝，不带则正常；加 `*` 等于让任意网页也能连。
+- 用完后正常退出客户端即可关闭端口，不需要常驻。
+
+## 命令行直接用
+
+```bash
+# 列工具
+python server.py --list-tools
+
+# 查状态
+python server.py --call doubao_status --args "{}"
+
+# 提问
+python server.py --call doubao_ask --args "{\"question\":\"你好\"}"
+
+# 读本地目录
+python server.py --call doubao_ask_file \
+  --args "{\"question\":\"这目录里有什么\",\"path\":\"C:\\\\某个路径\"}"
+```
+
+## 为什么不直接调网页接口
+
+官方没有开放个人版 API。直接复用网页端的 `/chat/completion` 会被平台风控拒绝
+（错误码 `710022004`，`error_msg` 写的是 "rate limited"，实际是风控而不是限流）。
+
+本项目不走这条路：它只用客户端自己的本地调试端口，在真实客户端里完成输入和发送，
+不伪造请求、不碰账号体系。代价是慢、依赖界面结构，见「已知限制」。
+
+## 为什么必须用客户端而非网页版
+
+网页版跑在字节的**云电脑沙箱**里。给它一个本地路径，它会回答：
+
+> 我没办法直接读取你电脑本地 ... 这个文件夹里的文件
+
+只有客户端是本机进程，才有文件访问权。这是本项目相较网页方案不可替代的价值。
+
+## 已知限制
+
+| 项 | 说明 |
+|---|---|
+| 平台 | 仅 Windows 验证过 |
+| 依赖客户端 | 豆包关了就不能用 |
+| 必须开 CDP | 需带 `--remote-debugging-port` 启动 |
+| 不可并发 | 单窗口单会话，并发会串消息 |
+| 同步阻塞 | `tools/call` 执行期间不处理其他请求，接入方需放宽超时 |
+| 响应慢 | 每请求至少 10 秒，读目录/分析图片实测 3–5 分钟 |
+| 界面会动 | 调用时能看到真实的 UI 操作 |
+| 版本敏感 | 元素选择器基于豆包 2.37.18 中文界面，大改版可能失效 |
+
+## 技术要点
+
+### 发消息必须三步
+
+```python
+# 1. 塞文本
+Input.insertText(text)
+
+# 2. 关键：手动派发 input 事件
+#    少了这步，React 内部状态不更新，回车时它认为输入框是空的
+el.dispatchEvent(new InputEvent('input', {bubbles: true, ...}))
+
+# 3. 回车
+Input.dispatchKeyEvent(key='Enter')
+```
+
+第 2 步是最容易踩的坑。
+
+### 读回复要挑对节点
+
+`[data-testid*="message"]` 会同时命中 **5 类**节点，其中两个是陷阱：
+
+- `message-list`：整个会话容器，实测 5361 字、104 行。取"最长"会一次性返回整段对话
+- `message_action_bar`：复制/点赞按钮条，只有 11 字
+- `union_message` / `message-block-container` / `receive_message`：同一内容的 4 层嵌套，外层带"免费""今天 02:29"
+
+正确做法：**锚定单条正文 `[data-testid="message_text_content"]`**，缺失时再退化到
+`message_content`，最后才用模糊匹配。只靠"长度最长 + y 最大"会在页面滚动时抓到
+`message-list`，把历史对话当成回复。
+
+## 文件结构
+
+```
+.
+├─ server.py              MCP 服务端（手写 JSON-RPC over stdio，零依赖）
+├─ cdp_client.py          CDP 客户端
+├─ install.py             一键安装 + 自检
+├─ audit.py               发布前脱敏审计（通用模式，不含个人信息）
+├─ audit.words.local.txt  本机自定义敏感词（不入库，.gitignore 已排除）
+├─ audit_selftest.py      审计模式自检（样本全为假值）
+├─ mcp.local.json         MCP 配置（install.py 自动生成，不入库）
+├─ requirements.txt
+├─ CONTRIBUTING.md        贡献指南
+├─ SKILL.md               给 AI 读的说明书
+├─ 使用说明.md             详细文档
+├─ LICENSE
+├─ .github/workflows/     CI（协议测试 + 脱敏自检）
+└─ tests/
+   ├─ test_mcp_stdio.py   协议冒烟测试（有断言，可进 CI）
+   ├─ test_extract.py     回复文本清洗用例
+   ├─ test_select.py      回复节点选取用例
+   └─ test_e2e.py         端到端测试（需 DOUBAO_E2E=1 才真发消息）
+```
+
+## 验证记录
+
+2026-11-29，Windows 11 + 豆包客户端 2.37.18（Chromium 147）：
+
+- 快捷方式透传 `--remote-debugging-port` 正常，双击后 4 秒 CDP 可用
+- 无 `--remote-allow-origins` 参数下握手成功（`suppress_origin=True`）
+- MCP 握手、工具列表、`doubao_ask`、`doubao_ask_file` 均实测通过
+- 新建会话里发一条消息并取回真实回执（"收到"）
+
+## 变更记录
+
+**2026-11-29 · 发布前修复**
+
+- 脱敏：审计自检样本改为纯假值；个人项目名/用户名移入 `audit.words.local.txt`（不入库）；
+  删除审计脚本里硬编码的密码片段；文档中的真实本机路径清除。`python audit.py` 已归零。
+- 回复判定：放弃"打标记 + 基线快照"（实测切会话/重渲染会把旧节点重建，标记全丢）。
+  改为**以本轮提问气泡为锚点**，只取 DOM 顺序在它之后的节点；找不到提问气泡直接报
+  "消息可能没发出去"，不再返回旧回答。短回答（"收到"）也能正确取到。
+- 选择器：实测 `[data-testid*="message"]` 会命中 `message-list`（整个会话容器，
+  5361 字），页面滚动时"取最长"会把整段历史对话当回复。改为锚定
+  `[data-testid="message_text_content"]`，并排除会话容器与按钮条。
+- CDP 握手：`websocket-client` 会自动补 `Origin` 头，豆包内核 147 连自身 origin 都 403。
+  改用 `suppress_origin=True` 后无需任何启动参数即可连接（实测通过）。
+- CDP：`_call` 超时不再静默返回 `{}`，改为抛 `CDPError`，真实原因不再被吞。
+- 安全：启动参数移除 `--remote-allow-origins=*`；连接改为 `suppress_origin=True`，
+  实测无参数可连（详见「安全边界」）。
+- 兼容：stdio 固定 UTF-8；`initialize` 回显客户端协议版本。
+- 测试：冒烟测试加断言并返回退出码；端到端测试需显式开启。
+
+## 参与贡献
+
+欢迎 PR，尤其这几类：
+
+- **适配新版客户端 DOM**——选择器失效是最常见的坏法，新版一发布通常就要修
+- **把同步阻塞改成异步任务 + 进度通知**（协议要动，见「已知限制」）
+- macOS / Linux 客户端调研——目前只在 Windows 上验证过
+- 文档、错误信息、测试用例
+
+开发环境、测试命令和提交前检查见 [CONTRIBUTING.md](./CONTRIBUTING.md)。
+
+## 免责
+
+非官方项目，与字节跳动无关联。本项目只通过客户端自身的本地调试端口操作本机界面，
+不修改客户端文件、不绕过账号体系，也不提供接口逆向或风控规避手段。
+
+请自行确认使用方式符合软件许可与服务条款，不要用于批量滥用、代刷、绕过付费等场景。
+作者不对使用后果负责。
+
+## License
+
+MIT © 2026 wgs2779294031
