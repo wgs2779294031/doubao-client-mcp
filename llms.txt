@@ -1,0 +1,56 @@
+# doubao-client-mcp
+
+> MCP server that exposes the Doubao (豆包) Windows desktop client to any AI agent over CDP:
+> ask questions, let Doubao read local files, and use its online search / image / video generation
+> inside the real desktop app. Unofficial; not affiliated with ByteDance.
+
+## 这是什么
+
+- 豆包官方没有开放个人版 API；直接复用网页端 `/chat/completion` 会被风控拒绝（错误码 `710022004`）。
+- 本项目只用客户端自身的 CDP 调试端口，在真实客户端界面里输入并发送，再把回复文本取出来。
+- 网页版跑在云端沙箱，读不到本机文件；只有桌面客户端是本机进程，才能读本地路径。
+
+## 提供的工具（MCP over stdio，共 4 个）
+
+- `doubao_ask(question: str) -> str` — 普通提问，返回回复正文；常见耗时 10–30 秒。
+- `doubao_ask_file(question: str, path: str) -> str` — 传本地文件或目录路径，由豆包自己读取；实测 3–5 分钟。
+- `doubao_status() -> dict` — 检查客户端是否在运行、CDP 是否可用。
+- `doubao_launch() -> dict` — 启动豆包客户端。
+
+## 安装
+
+```bash
+pip install -r requirements.txt
+python install.py
+```
+
+豆包必须带 `--remote-debugging-port=9222` 启动（快捷方式「目标」末尾追加即可）。若豆包已在运行，需先完全退出再启动。
+
+**不要**加 `--remote-allow-origins=*`：连接侧使用 `suppress_origin=True`，握手不带 `Origin`，加了反而让任意网页能连。
+
+## 接入 MCP 客户端
+
+`install.py` 会生成 `mcp.local.json`（stdio 配置），合并进客户端的 MCP 配置即可。
+
+**必须放宽超时**：本服务同步阻塞，`tools/call` 执行期间不处理其他请求。多数客户端默认 60 秒超时，建议设为 600 秒以上。
+
+## 已知限制
+
+- 仅 Windows 验证过（Windows 11 + 豆包 2.37.18 / Chromium 147）。
+- 依赖客户端运行；关掉客户端即不可用。
+- 单窗口单会话，不可并发，并发会串消息。
+- 响应慢：每请求至少 10 秒。
+- 元素选择器依赖当前中文界面结构，客户端大改版可能失效——这是最常见的坏法。
+- 调用时能看到真实的界面操作。
+
+## 不要做什么
+
+- 不要并发调用，不要用于批量滥用、代刷、绕过付费或风控规避。
+- 不要把 CDP 端口暴露到公网（默认只绑 `127.0.0.1`）。
+
+## 链接
+
+- Repo: https://github.com/wgs2779294031/doubao-client-mcp
+- 贡献指南: https://github.com/wgs2779294031/doubao-client-mcp/blob/main/CONTRIBUTING.md
+- 给 AI 的说明书: https://github.com/wgs2779294031/doubao-client-mcp/blob/main/SKILL.md
+- License: MIT

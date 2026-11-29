@@ -1,9 +1,21 @@
 # 调用豆包工具 · doubao-client-mcp
 
+**MCP server for the Doubao (豆包) desktop client on Windows.** An AI agent can call Doubao — ask a question, let it read local files, use its online search and image/video generation — by driving the real desktop app over CDP. Works with any MCP client.
+
 > 把豆包桌面客户端封装成 MCP 工具，让任意智能体可以编程调用它——**包括让它读你本机的文件**。
 
 > **状态（2026-11-29）**：可用、欢迎 PR。官方 CLI（`@bytedance/doubao-cli`）目前只对团队/企业
 > 订阅开放，个人账号仍需要本项目这类方案。非官方项目，与字节跳动无关。
+
+## Features
+
+- `doubao_ask(question)` — 把问题发给真实的桌面客户端，返回回复正文
+- `doubao_ask_file(question, path)` — 传本地路径，豆包自己去读文件或目录（实测 3–5 分钟）
+- `doubao_status()` / `doubao_launch()` — 健康检查与冷启动
+- **零 SDK**：手写 JSON-RPC over stdio，任何支持 MCP 的客户端都能接
+- **不逆向接口**：只走客户端自己的本地调试端口，在真实界面里输入和发送，不伪造请求、不碰账号体系
+- **免费个人账号可用**：官方 `@bytedance/doubao-cli` 目前仅团队/企业订阅开放
+- Windows 11 实测通过，MIT 许可
 
 ## 这个项目做什么
 
@@ -186,6 +198,7 @@ Input.dispatchKeyEvent(key='Enter')
 ├─ requirements.txt
 ├─ CONTRIBUTING.md        贡献指南
 ├─ SKILL.md               给 AI 读的说明书
+├─ llms.txt               项目摘要（llms.txt 约定，供模型抓取）
 ├─ LICENSE
 ├─ .github/workflows/     CI（协议测试 + 脱敏自检）
 └─ tests/
