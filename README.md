@@ -169,8 +169,8 @@ Input.dispatchKeyEvent(key='Enter')
 - `union_message` / `message-block-container` / `receive_message`：同一内容的 4 层嵌套，外层带"免费""今天 02:29"
 
 正确做法：**锚定单条正文 `[data-testid="message_text_content"]`**，缺失时再退化到
-`message_content`，最后才用模糊匹配。只靠"长度最长 + y 最大"会在页面滚动时抓到
-`message-list`，把历史对话当成回复。
+`message_content`，最后才用模糊匹配；并以本轮提问气泡为锚点，只取 DOM 顺序在其之后的节点。
+只靠"长度最长 + y 最大"会在页面滚动时抓到 `message-list`，把历史对话当成回复。
 
 ## 文件结构
 
@@ -186,7 +186,6 @@ Input.dispatchKeyEvent(key='Enter')
 ├─ requirements.txt
 ├─ CONTRIBUTING.md        贡献指南
 ├─ SKILL.md               给 AI 读的说明书
-├─ 使用说明.md             详细文档
 ├─ LICENSE
 ├─ .github/workflows/     CI（协议测试 + 脱敏自检）
 └─ tests/
