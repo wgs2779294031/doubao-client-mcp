@@ -12,7 +12,7 @@
     3. Input.insertText 塞入文本
     4. 手动派发 InputEvent（关键！否则 React 状态不更新，回车无效）
     5. Input.dispatchKeyEvent 回车
-    6. 轮询读取回复节点
+    6. 轮询 [data-testid*=message] 节点读回复
 
   为什么必须这样：
     请求必须由客户端自己发出。网页接口会被平台风控拒绝（错误码 710022004），
@@ -105,7 +105,7 @@ class DoubaoCDP:
         try:
             # suppress_origin=True：握手时不发 Origin 头。
             # Chromium 111+ 只校验带 Origin 的连接，豆包内核 147 连
-            # http://127.0.0.1:9222 这个自身 origin 都拒绕（实测 403），
+            # http://127.0.0.1:9222 这个自身 origin 都拒绝（实测 403），
             # 只有不带 Origin 才能过——所以不需要 --remote-allow-origins 参数。
             self.ws = create_connection(
                 target["webSocketDebuggerUrl"],
