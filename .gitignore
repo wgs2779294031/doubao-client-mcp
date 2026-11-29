@@ -1,0 +1,21 @@
+# 忽略
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 本机配置（install.py 生成，路径因机器而异）
+mcp.local.json
+
+# 本机备份（快捷方式原始参数等）
+_backup/
+
+# 本机自定义敏感词表（个人项目名、用户名等，不公开）
+audit.words.local.txt
+
+# 测试产物
+*.log
+sse_raw.bin
+*.png
+!assets/*.png

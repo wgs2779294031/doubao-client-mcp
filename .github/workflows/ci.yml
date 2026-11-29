@@ -1,0 +1,34 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install deps
+        run: pip install -r requirements.txt
+
+      - name: Audit rules self-test
+        run: python audit_selftest.py
+
+      - name: Secret / personal data audit
+        run: python audit.py
+
+      - name: Reply text extraction
+        run: python tests/test_extract.py
+
+      - name: Reply node selection
+        run: python tests/test_select.py
+
+      - name: MCP protocol smoke test
+        run: python tests/test_mcp_stdio.py
