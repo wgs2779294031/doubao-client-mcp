@@ -70,6 +70,22 @@ set DOUBAO_E2E=1 && python tests/test_e2e.py
 - 复现步骤，以及服务端 stderr 里的报错
 - 如果是「取不到回复 / 取到旧回复」，附一条脱敏后的 DOM 片段（`message_text_content` 附近）
 
+## 发布新版本
+
+包在 PyPI 上叫 [`doubao-client-mcp`](https://pypi.org/project/doubao-client-mcp/)，发布流程：
+
+```bash
+# 1. 改 doubao_client_mcp/__init__.py 和 pyproject.toml 里的版本号
+# 2. 构建
+python -m build --sdist --wheel
+# 3. 校验后上传（需要 .pypirc 里的 API token）
+python -m twine check dist/*
+python -m twine upload dist/*
+# 4. 在 GitHub 打同名 tag 的 Release，写变更说明
+```
+
+发布前跑一遍「提交前必须通过」的全部命令。PyPI 上同一版本号只能传一次，传错了只能升版本号重发。
+
 ## PR
 
 - 一个 PR 只做一件事，标题写清楚改的是哪一层（选择器 / 协议 / 文档 / 测试）
