@@ -77,7 +77,28 @@ def main() -> int:
         bad += 1
         print(f"FAIL 附件校验抛了别的异常: {type(e).__name__}: {e}")
 
-    print(f"\n{len(CASES) + 2 - bad}/{len(CASES) + 2} 通过")
+    # 选项匹配：序号 / 标题前缀 / 都匹配不上
+    panel = {"question": "q", "choices": [
+        {"index": 1, "title": "演示多选面板", "desc": ""},
+        {"index": 2, "title": "随便聊聊", "desc": ""},
+    ]}
+    db0 = DoubaoCDP()
+    for want, expect in (("2", "随便聊聊"), ("随便", "随便聊聊"),
+                         ("演示", "演示多选面板")):
+        got = db0._match_choice(panel, want)
+        if got and got["title"] == expect:
+            print(f"ok   选项匹配 {want} -> {expect}")
+        else:
+            bad += 1
+            print(f"FAIL 选项匹配 {want}，拿到 {got}")
+    if db0._match_choice(panel, "不存在的项") is None:
+        print("ok   匹配不上的选项返回 None")
+    else:
+        bad += 1
+        print("FAIL 匹配不上却返回了东西")
+
+    total = len(CASES) + 6
+    print(f"\n{total - bad}/{total} 通过")
     return 1 if bad else 0
 
 

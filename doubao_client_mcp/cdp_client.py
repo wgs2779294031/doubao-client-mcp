@@ -83,6 +83,24 @@ class CancelledError(CDPError):
     """
 
 
+class NeedsChoice(CDPError):
+    """澄清/选项面板弹出来了，等用户选一个才继续。
+
+    客户端会渲染一个 radio 卡片列表（fieldset.interaction-options），
+    点一下选项就直接发出去，没有「确定」按钮。把选项原样交出去，
+    让调用方决定选哪个，别在这儿替它猜。
+    """
+
+    def __init__(self, message: str, question: str = "", choices: list = None,
+                 conversation_id: str = "", multi: bool = False, step: str = ""):
+        super().__init__(message)
+        self.question = question or ""
+        self.choices = choices or []
+        self.conversation_id = conversation_id or ""
+        self.multi = multi
+        self.step = step or ""
+
+
 class StillRunning(CDPError):
     """等到超时，但任务还在跑（工作模式常见）。
 
@@ -914,6 +932,202 @@ class DoubaoCDP:
         return os.path.join(os.path.expanduser("~"), "Doubao", "chats",
                             time.strftime("%Y-%m-%d"))
 
+    # ---------- 选项面板（工作模式反问澄清时出现） ----------
+
+    _OPTIONS_JS = """
+    (() => {
+      const fs = document.querySelector('[class*="interaction-options"]');
+      if (!fs) return '';
+      const sec = fs.closest('section') || fs.parentElement;
+      const text = sec.innerText || '';
+      const head = (text.split('\\n')[0] || '').trim();
+      const rows = [...fs.querySelectorAll('label')].map((l, i) => {
+        const lines = (l.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean);
+        const title = lines.find(s => !/^\\d+$/.test(s)) || '';
+        const idx = lines.find(s => /^\\d+$/.test(s)) || String(i + 1);
+        const desc = lines[lines.indexOf(title) + 1] || '';
+        return {index: +idx, title: title, desc: desc};
+      }).filter(r => r.title);
+      const first = fs.querySelector('input');
+      const m = text.match(/(\\d+)\\s*\\/\\s*(\\d+)/);
+      return JSON.stringify({
+        question: head,
+        multi: first ? first.type === 'checkbox' : false,
+        step: m ? (m[1] + '/' + m[2]) : '',
+        choices: rows,
+      });
+    })()
+    """
+
+    def choices(self) -> dict:
+        """当前页上有没有选项面板；有就返回 {question, choices}"""
+        if not self.ws:
+            self.connect()
+        raw = self.ev(self._OPTIONS_JS, timeout=8000)
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw) if isinstance(raw, str) else raw
+        except Exception:
+            return {}
+        if not data or not data.get("choices"):
+            return {}
+        return data
+
+    def _match_choice(self, data: dict, want: str):
+        want = str(want).strip()
+        if want.isdigit():
+            hit = next((c for c in data["choices"] if c["index"] == int(want)), None)
+            if hit:
+                return hit
+        return next((c for c in data["choices"]
+                     if c["title"].startswith(want) or want in c["title"]), None)
+
+    def _click_label(self, index: int) -> bool:
+        pos = self.ev(
+            "(() => {"
+            "const fs = document.querySelector('[class*=\"interaction-options\"]');"
+            "const ls = [...fs.querySelectorAll('label')];"
+            f"const l = ls[{index - 1}];"
+            "if (!l) return '';"
+            "const r = l.getBoundingClientRect();"
+            "return JSON.stringify({x: Math.round(r.x + r.width / 2),"
+            " y: Math.round(r.y + r.height / 2)});"
+            "})()", timeout=6000)
+        if not pos:
+            return False
+        p = json.loads(pos)
+        for t in ("mouseMoved", "mousePressed", "mouseReleased"):
+            self._call("Input.dispatchMouseEvent", {
+                "type": t, "x": p["x"], "y": p["y"],
+                "button": "left", "clickCount": 1}, timeout=6000)
+            time.sleep(0.2)
+        return True
+
+    def _click_nav(self, labels) -> str:
+        """点面板上的导航按钮（下一个/提交…），返回点中的 aria 或文本"""
+        pos = self.ev(
+            "(() => {"
+            "const fs = document.querySelector('[class*=\"interaction-options\"]');"
+            "const sec = fs.closest('section') || fs.parentElement;"
+            f"const want = {json.dumps(list(labels))};"
+            "const hit = [...sec.querySelectorAll('button')].find(b => {"
+            "  if (b.offsetParent === null || b.disabled) return false;"
+            "  const key = (b.getAttribute('aria-label') || '') + ' '"
+            "    + ((b.innerText || '').replace(/\\s+/g, ' ').trim());"
+            "  return want.some(w => key.includes(w));"
+            "});"
+            "if (!hit) return '';"
+            "const r = hit.getBoundingClientRect();"
+            "return JSON.stringify({x: Math.round(r.x + r.width / 2),"
+            " y: Math.round(r.y + r.height / 2),"
+            " k: (hit.getAttribute('aria-label') || hit.innerText || '').trim()});"
+            "})()", timeout=6000)
+        if not pos:
+            return ""
+        p = json.loads(pos)
+        for t in ("mouseMoved", "mousePressed", "mouseReleased"):
+            self._call("Input.dispatchMouseEvent", {
+                "type": t, "x": p["x"], "y": p["y"],
+                "button": "left", "clickCount": 1}, timeout=6000)
+            time.sleep(0.2)
+        return p.get("k", "")
+
+    def pick_choice(self, choice) -> dict:
+        """选选项，返回 {picked, mode}。
+
+        面板有两种：
+          - 单选（radio）：点 label 立刻发出去，没有确认按钮
+          - 多选（checkbox，可能是「第 3/4 题」这种问卷）：勾完再点「下一个」或提交
+        choice 支持序号/标题前缀，多选用逗号分隔（"1,3"）。
+        """
+        data = self.choices()
+        if not data:
+            raise CDPError("当前页面没有选项面板（可能已经选过或还没弹出来）")
+        wants = [x.strip() for x in str(choice).replace("，", ",").split(",") if x.strip()]
+        if not wants:
+            raise CDPError("choice 不能为空")
+
+        hits, missing = [], []
+        for w in wants:
+            h = self._match_choice(data, w)
+            (hits.append(h) if h else missing.append(w))
+        if missing:
+            titles = "、".join(f'{c["index"]}{c["title"]}' for c in data["choices"])
+            raise CDPError(f"没有「{'、'.join(missing)}」。可选：{titles}")
+        if not data.get("multi") and len(hits) > 1:
+            raise CDPError("这是单选面板，只能选一个")
+
+        before_key = (data.get("question", ""),
+                      tuple(c["title"] for c in data["choices"]))
+        for h in hits:
+            if not self._click_label(h["index"]):
+                raise CDPError(f"点不到选项 {h['index']}{h['title']}")
+
+        picked = "、".join(h["title"] for h in hits)
+        if not data.get("multi"):
+            # 单选：点完就发走了，等面板变化即可
+            pass
+        else:
+            # 多选：勾完要点「下一个」/「提交」
+            nav = self._click_nav(["下一个", "提交", "完成", "确定", "发送"])
+            if not nav:
+                raise CDPError(
+                    "多选面板里没找到「下一个/提交」按钮，先把选项勾上了，"
+                    "但发不出去。把这一刻的界面发我，我补按钮选择器")
+
+        deadline = time.time() + 12
+        while time.time() < deadline:
+            time.sleep(0.5)
+            now = self.choices()
+            if not now:
+                return {"picked": picked, "mode": "multi" if data.get("multi") else "single"}
+            key = (now.get("question", ""),
+                   tuple(c["title"] for c in now.get("choices") or []))
+            if key != before_key:
+                return {"picked": picked, "mode": "multi" if data.get("multi") else "single"}
+        raise CDPError("点了选项但面板没动，可能没点中")
+
+    def _wait_reply(self, timeout: int = 300, cancel_check=None,
+                    start: float = None) -> dict:
+        """等一轮输出结束，返回 {answer, artifacts}。给「选完选项之后」用。"""
+        if not self.ws:
+            self.connect()
+        start = start or time.time()
+        baseline = self._snapshot_chats()
+        quiet, state, text = 0, {}, ""
+        while time.time() - start < timeout:
+            time.sleep(2)
+            if cancel_check and cancel_check():
+                try:
+                    self.last_stop = self.stop_generation()
+                except Exception as e:
+                    self.last_stop = {"stopped": False, "error": str(e)}
+                raise CancelledError("请求被调用方取消")
+            # 又弹出一个面板（多轮澄清）就停在这儿，交回去让调用方再选
+            again = self.choices()
+            if again and again["choices"]:
+                raise NeedsChoice("又弹出了新的选项面板",
+                                  question=again.get("question", ""),
+                                  choices=again["choices"],
+                                  multi=again.get("multi", False),
+                                  step=again.get("step", ""))
+            state = self.task_state()
+            quiet = 0 if state.get("working") else quiet + 1
+            nodes = self._nodes()
+            if len(nodes) >= 2:
+                text = self._extract_reply(
+                    max(nodes, key=lambda n: n["i"])["t"], "")
+            if quiet >= 3 and text:
+                break
+            if quiet >= 4 and not text:
+                arts = self.collect_artifacts(since_ts=start, baseline=baseline)
+                if arts:
+                    break
+        arts = self.collect_artifacts(since_ts=start, baseline=baseline)
+        self.last_artifacts = arts
+        return {"answer": text, "artifacts": arts, "progress": state}
+
     def task_state(self) -> dict:
         """读界面上的「还在跑吗」。
 
@@ -1259,6 +1473,19 @@ class DoubaoCDP:
                 raise CancelledError("请求被调用方取消")
             text, seen = self._pick_answer(self._nodes(), question)
             seen_question = seen_question or seen
+            # 它反问澄清时会弹一个选项面板，停在这儿等人选。
+            # 这时候再怎么等都等不到正文，直接把选项交回去。
+            panel = self.choices()
+            if panel and panel.get("choices"):
+                try:
+                    cid = self.current_conversation().get("conversation_id") or ""
+                except Exception:
+                    cid = ""
+                raise NeedsChoice(
+                    "工作模式弹出了选项面板，需要先选一个才继续",
+                    question=panel.get("question", ""),
+                    choices=panel["choices"], conversation_id=cid,
+                    multi=panel.get("multi", False), step=panel.get("step", ""))
             # 工作模式跑长任务时，聊天区可以长时间一个字都没有，
             # 只在右边写文件、中间刷步骤标签。所以要单独看「还在跑吗」。
             state = self.task_state()

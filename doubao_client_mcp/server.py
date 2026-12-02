@@ -41,9 +41,9 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 from .cdp_client import (DoubaoCDP, CDPError, CancelledError, StillRunning,
-                         DEFAULT_CDP_PORT, CLIENT_EXE)
+                         NeedsChoice, DEFAULT_CDP_PORT, CLIENT_EXE)
 
-SERVER_VERSION = "1.7.0"
+SERVER_VERSION = "1.8.0"
 
 # 本服务真实支持的协议版本，从新到旧。握手时：客户端报的版本在表里就回它，
 # 不在表里就回我们的最高版本，由客户端决定要不要继续——不能把客户端的版本原样抄回去。
@@ -231,6 +231,29 @@ TOOLS = [
         }
     },
     {
+        "name": "doubao_choose",
+        "description": (
+            "工作模式反问澄清、弹出选项面板时，选一个继续。doubao_ask 返回 "
+            "status=awaiting_choice 时用它：choice 可传序号（1/2/3）或选项标题前缀。"
+            "选完自动等任务跑完，返回 answer 和 artifacts。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "choice": {
+                    "type": "string",
+                    "description": "选项序号（如 \"2\"）或标题前缀（如 \"随便聊聊\"）"
+                },
+                "timeout": {
+                    "type": "integer",
+                    "description": "选完之后最多等多少秒，默认 300",
+                    "default": 300
+                }
+            },
+            "required": ["choice"]
+        }
+    },
+    {
         "name": "doubao_wait",
         "description": (
             "等一个还在跑的任务收尾，不发新消息。doubao_ask 返回 status=running 时，"
@@ -327,6 +350,21 @@ def tool_doubao_ask(question: str, timeout: int = 300,
         }
     except CancelledError:
         raise
+    except NeedsChoice as e:
+        # 它反问澄清了：把选项原样交出去，让调用方（或用户）决定，不替它猜
+        return {
+            "ok": False,
+            "status": "awaiting_choice",
+            "error": str(e),
+            "question": e.question,
+            "choices": e.choices,
+            "multi": e.multi,
+            "step": e.step,
+            "conversation_id": e.conversation_id,
+            "hint": ("这是多选题，choice 用逗号分隔，如 \"1,3\"；"
+                     "用 doubao_choose 选，任务会接着跑" if e.multi else
+                     "用 doubao_choose(choice=序号或标题) 选一个，任务会接着跑"),
+        }
     except StillRunning as e:
         # 工作模式跑长任务是常态，超时不该是「失败」：
         # 把进度、已落盘产物、会话 ID 都交出去，让调用方接着等
@@ -357,6 +395,42 @@ def tool_doubao_wait(conversation_id: str = "", timeout: int = 600) -> dict:
         return {"ok": True, **res}
     except CancelledError:
         raise
+    except CDPError as e:
+        return {"ok": False, "error": str(e), "hint": _hint()}
+    except Exception as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint()}
+
+
+def tool_doubao_choose(choice: str = "", timeout: int = 300) -> dict:
+    try:
+        with DoubaoCDP() as db:
+            picked = db.pick_choice(choice)
+            res = db._wait_reply(timeout=timeout)
+            arts = res["artifacts"]
+            conv = db.current_conversation()
+        dirs = {os.path.dirname(a["path"]) for a in arts}
+        return {
+            "ok": True,
+            "status": "done",
+            "choice": picked.get("picked"),
+            "choice_mode": picked.get("mode"),
+            "answer": res["answer"],
+            "artifacts": arts,
+            "artifact_dir": dirs.pop() if len(dirs) == 1 else None,
+            "conversation_id": conv.get("conversation_id"),
+            "conversation_title": conv.get("title"),
+        }
+    except CancelledError:
+        raise
+    except NeedsChoice as e:
+        return {
+            "ok": False,
+            "status": "awaiting_choice",
+            "error": str(e),
+            "question": e.question,
+            "choices": e.choices,
+            "hint": "又弹了新的选项，再调一次 doubao_choose",
+        }
     except CDPError as e:
         return {"ok": False, "error": str(e), "hint": _hint()}
     except Exception as e:
@@ -477,6 +551,8 @@ DISPATCH = {
         int(a.get("limit", 20)), a.get("keyword", "")),
     "doubao_conversation": lambda a, c=None: tool_doubao_conversation(),
     "doubao_models": lambda a, c=None: tool_doubao_models(),
+    "doubao_choose": lambda a, c=None: tool_doubao_choose(
+        a.get("choice", ""), int(a.get("timeout", 300))),
     "doubao_wait": lambda a, c=None: tool_doubao_wait(
         a.get("conversation_id", ""), int(a.get("timeout", 600))),
     "doubao_status": lambda a, c=None: tool_doubao_status(),

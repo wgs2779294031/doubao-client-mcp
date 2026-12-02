@@ -116,6 +116,19 @@ md、代码等）。和 `ask_file` 的区别：这是**真的把文件发进对�
 - 支持单个文件
 - 图片、PDF、Word、Excel、代码都能读
 
+### doubao_choose
+
+```json
+{"choice": "2 或 \"1,3\"（多选）", "timeout": 300}
+```
+
+工作模式反问澄清时会弹一张选项卡片。`doubao_ask` 遇到它不会干等，而是返回
+`status=awaiting_choice` + `question` + `choices`（带 `multi` 和 `step`）。
+用这个工具选：`choice` 传序号或标题前缀，多选用逗号分隔。选完自动等任务跑完。
+
+注意：单选点一下就直接发出，没有确认按钮；多选（问卷形式，如「3 / 4」）勾完要点「下一个」。
+可能连着弹好几题，每轮都会返回 `awaiting_choice`，接着选就行。
+
 ### doubao_wait
 
 ```json
