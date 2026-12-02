@@ -47,7 +47,7 @@ Chromium 只校验带 `Origin` 的连接。加上这个参数反而会让浏览�
 ### doubao_ask
 
 ```json
-{"question": "要问的问题", "mode": "work", "model": "可选，如 豆包 2.1 Pro", "files": ["可选，本地文件绝对路径"], "timeout": 300, "conversation_id": "可选，形如 384xxxxxxxxxxxxxx"}
+{"question": "要问的问题", "mode": "work", "model": "可选，如 豆包 2.1 Pro", "files": ["可选，本地文件绝对路径"], "env": "local 或 cloud", "permission": "ask / auto / all", "project": "可选，项目名前缀", "timeout": 300, "conversation_id": "可选，形如 384xxxxxxxxxxxxxx"}
 ```
 
 普通提问。适合需要豆包联网检索、多步执行、调用它自己的技能时。
@@ -67,6 +67,11 @@ Chromium 只校验带 `Origin` 的连接。加上这个参数反而会让浏览�
 `files` 可选，本地文件绝对路径数组，发送前先当附件挂到输入框（图片、PDF、Word、Excel、
 md、代码等）。和 `ask_file` 的区别：这是**真的把文件发进对话**，`ask_file` 只是把路径
 写进问题让豆包自己去读。
+
+`env` / `permission` / `project` 可选，只在新建时生效（传了 `conversation_id` 就忽略）：
+`env` 是执行环境（local 本地电脑 / cloud 云电脑 / 设备名，切云电脑要等几十秒）；
+`permission` 是文件与联网权限（ask 始终询问 / auto 按需确认 / all 全部允许）；
+`project` 把任务归到某个项目下（按名字前缀匹配）。落完会回读胶囊文本校验，不一致直接报错。
 
 **产物回传**：工作模式会把文件写在本机 `~\Doubao\chats\<日期>\new-chat[-N]\`，返回值里
 `artifacts` 给每个新文件的 `path` / `size` / `mtime`，同目录时 `artifact_dir` 给目录。

@@ -92,6 +92,13 @@ class DoubaoCDP:
         self.ws = None
         self._mid = 0
         self._page_url = None
+        # 最近一次 ask 的副产物，给上层拼返回值用
+        self.last_artifacts = []
+        self.last_attachments = None
+        self.last_stop = None
+        self.last_env = None
+        self.last_permission = None
+        self.last_project = None
 
     # ---------- 连接管理 ----------
 
@@ -512,6 +519,226 @@ class DoubaoCDP:
             raise CDPError(f"选模型没生效：期望「{name}」，chip 仍显示「{after}」")
         return {"model": after, "changed": True, "before": before}
 
+    # ---------- 输入区胶囊：执行环境 / 权限 / 项目 ----------
+
+    _ENV_CHIP = '[data-testid="chat_input_action_mode"]'
+    _PERM_LABELS = ("始终询问", "按需确认", "全部允许")
+    _PERM_ALIASES = {
+        "ask": "始终询问", "confirm": "始终询问", "始终询问": "始终询问",
+        "auto": "按需确认", "ondemand": "按需确认", "按需确认": "按需确认",
+        "all": "全部允许", "allow": "全部允许", "全部允许": "全部允许",
+    }
+    _ENV_ALIASES = {
+        "local": "本地电脑", "本地": "本地电脑", "本地电脑": "本地电脑",
+        "cloud": "云电脑", "云": "云电脑", "云电脑": "云电脑",
+    }
+
+    def _menus(self, role: str = "menuitem") -> list:
+        raw = self.ev(
+            f"JSON.stringify([...document.querySelectorAll('[role=\"{role}\"]')]"
+            ".filter(e => e.offsetParent !== null)"
+            ".map(e => (e.innerText || '').replace(/\\s+/g, ' ').trim()))",
+            timeout=6000)
+        try:
+            return json.loads(raw) if raw else []
+        except Exception:
+            return []
+
+    def _click_item(self, want: str, role: str = "menuitem", contains: bool = False) -> str:
+        """点菜单里匹配 want 的那一项，返回它的文本；没找到返回空串"""
+        js = ("(() => {"
+              f"const want = {json.dumps(want)};"
+              f"const rows = [...document.querySelectorAll('[role=\"{role}\"]')]"
+              ".filter(e => e.offsetParent !== null);"
+              "const hit = rows.find(e => {"
+              "  const t = (e.innerText || '').replace(/\\s+/g, ' ').trim();"
+              f"  return {'t.includes(want)' if contains else 't.startsWith(want)'};"
+              "});"
+              "if (!hit) return '';"
+              "const r = hit.getBoundingClientRect();"
+              "return JSON.stringify({x: Math.round(r.x + r.width / 2),"
+              " y: Math.round(r.y + r.height / 2),"
+              " t: (hit.innerText || '').replace(/\\s+/g, ' ').trim()});"
+              "})()")
+        raw = self.ev(js, timeout=6000)
+        if not raw:
+            return ""
+        try:
+            pos = json.loads(raw)
+        except Exception:
+            return ""
+        for t in ("mouseMoved", "mousePressed", "mouseReleased"):
+            self._call("Input.dispatchMouseEvent", {
+                "type": t, "x": pos["x"], "y": pos["y"],
+                "button": "left", "clickCount": 1,
+            }, timeout=6000)
+            time.sleep(0.15)
+        return pos.get("t", "")
+
+    def current_env(self) -> str:
+        if not self.ws:
+            self.connect()
+        return (self.ev(f"(() => {{const e = document.querySelector('{self._ENV_CHIP}');"
+                        "return e ? (e.innerText || '').replace(/\\s+/g, ' ').trim() : '';})()",
+                        timeout=6000) or "")
+
+    def _perm_chip_js(self, action: str = "rect") -> str:
+        labels = json.dumps(list(self._PERM_LABELS))
+        if action == "text":
+            return ("(() => {"
+                    f"const labels = {labels};"
+                    "const hit = [...document.querySelectorAll('button')]"
+                    ".find(e => labels.includes((e.innerText || '').trim())"
+                    " && e.offsetParent !== null);"
+                    "return hit ? (hit.innerText || '').trim() : '';})()")
+        return ("(() => {"
+                f"const labels = {labels};"
+                "const hit = [...document.querySelectorAll('button')]"
+                ".find(e => labels.includes((e.innerText || '').trim())"
+                " && e.offsetParent !== null);"
+                "if (!hit) return '';"
+                "const r = hit.getBoundingClientRect();"
+                "return JSON.stringify({x: Math.round(r.x + r.width / 2),"
+                " y: Math.round(r.y + r.height / 2)});})()")
+
+    def current_permission(self) -> str:
+        if not self.ws:
+            self.connect()
+        return (self.ev(self._perm_chip_js("text"), timeout=6000) or "")
+
+    def set_permission(self, name: str, timeout: int = 15) -> dict:
+        """切权限档位：ask/始终询问、auto/按需确认、all/全部允许。
+
+        只在新建页有这排胶囊；已有会话里找不到就直接说清楚，不静默跳过。
+        """
+        key = (name or "").strip()
+        want = self._PERM_ALIASES.get(key.lower(), key)
+        if want not in self._PERM_LABELS:
+            raise CDPError(f"未知权限档位: {name!r}（可用 ask / auto / all，"
+                           f"或直接写 始终询问 / 按需确认 / 全部允许）")
+        if not self.ws:
+            self.connect()
+        before = self.current_permission()
+        if not before:
+            raise CDPError("界面上没有权限胶囊（新对话页才有），已有会话里改不了")
+        if before == want:
+            return {"permission": before, "changed": False}
+
+        rect = self.ev(self._perm_chip_js(), timeout=6000)
+        if not rect:
+            raise CDPError("点不到权限胶囊")
+        pos = json.loads(rect)
+        for t in ("mouseMoved", "mousePressed", "mouseReleased"):
+            self._call("Input.dispatchMouseEvent", {
+                "type": t, "x": pos["x"], "y": pos["y"],
+                "button": "left", "clickCount": 1}, timeout=6000)
+            time.sleep(0.15)
+
+        deadline = time.time() + max(4, timeout)
+        hit = ""
+        while time.time() < deadline and not hit:
+            time.sleep(0.4)
+            hit = self._click_item(want, "menuitem")
+        if not hit:
+            for t in ("keyDown", "keyUp"):
+                self._call("Input.dispatchKeyEvent", {
+                    "type": t, "windowsVirtualKeyCode": 27,
+                    "key": "Escape", "code": "Escape"}, timeout=6000)
+            raise CDPError(f"权限菜单里没有「{want}」")
+
+        time.sleep(0.6)
+        after = self.current_permission()
+        if after != want:
+            raise CDPError(f"权限没切成：期望「{want}」，chip 仍显示「{after}」")
+        return {"permission": after, "changed": True, "before": before}
+
+    def set_env(self, name: str, timeout: int = 90) -> dict:
+        """切执行环境：local/云电脑。切云电脑要等实例起来，所以超时给得宽。"""
+        key = (name or "").strip()
+        want = self._ENV_ALIASES.get(key.lower(), key)
+        if not want:
+            raise CDPError("执行环境不能为空（local / cloud / 设备名）")
+        if not self.ws:
+            self.connect()
+        before = self.current_env()
+        if before == want:
+            return {"env": before, "changed": False}
+
+        self._trusted_click(self._ENV_CHIP)
+        deadline = time.time() + 15
+        hit = ""
+        while time.time() < deadline and not hit:
+            time.sleep(0.5)
+            # 这项的菜单是「对话 / 工作任务 本地电脑 / 云电脑 / 设备名」，
+            # 所以用包含匹配，不能整串相等
+            hit = self._click_item(want, "menuitem", contains=True)
+        if not hit:
+            for t in ("keyDown", "keyUp"):
+                self._call("Input.dispatchKeyEvent", {
+                    "type": t, "windowsVirtualKeyCode": 27,
+                    "key": "Escape", "code": "Escape"}, timeout=6000)
+            raise CDPError(f"执行环境菜单里没有「{want}」")
+
+        deadline = time.time() + timeout
+        after = self.current_env()
+        while time.time() < deadline and after != want:
+            time.sleep(1.5)
+            after = self.current_env()
+        if after != want:
+            raise CDPError(f"执行环境没切过去：期望「{want}」，chip 仍显示「{after}」。"
+                           f"切云电脑可能要几十秒，可以稍后手动看一眼")
+        return {"env": after, "changed": True, "before": before}
+
+    def current_project(self) -> str:
+        if not self.ws:
+            self.connect()
+        return (self.ev(
+            "(() => {const b = [...document.querySelectorAll('button')]"
+            ".find(e => ['项目'].includes((e.innerText || '').trim())"
+            " && e.offsetParent !== null);"
+            "return b ? (b.innerText || '').trim() : '';})()", timeout=6000) or "")
+
+    def set_project(self, name: str, timeout: int = 15) -> dict:
+        """新建页上给这条任务挑一个项目（侧边栏那套项目分组）。"""
+        want = (name or "").strip()
+        if not want:
+            raise CDPError("项目名不能为空")
+        if not self.ws:
+            self.connect()
+        before = self.current_project()
+        if before == want:
+            return {"project": before, "changed": False}
+        rect = self.ev(
+            "(() => {const b = [...document.querySelectorAll('button')]"
+            ".find(e => ['项目'].includes((e.innerText || '').trim())"
+            " && e.offsetParent !== null);"
+            "if (!b) return '';"
+            "const r = b.getBoundingClientRect();"
+            "return JSON.stringify({x: Math.round(r.x + r.width / 2),"
+            " y: Math.round(r.y + r.height / 2)});})()", timeout=6000)
+        if not rect:
+            raise CDPError("界面上没有「项目」胶囊（新建页才有），已有会话里改不了")
+        pos = json.loads(rect)
+        for t in ("mouseMoved", "mousePressed", "mouseReleased"):
+            self._call("Input.dispatchMouseEvent", {
+                "type": t, "x": pos["x"], "y": pos["y"],
+                "button": "left", "clickCount": 1}, timeout=6000)
+            time.sleep(0.15)
+
+        deadline = time.time() + max(4, timeout)
+        hit = ""
+        while time.time() < deadline and not hit:
+            time.sleep(0.4)
+            hit = self._click_item(want, "option")
+        if not hit:
+            for t in ("keyDown", "keyUp"):
+                self._call("Input.dispatchKeyEvent", {
+                    "type": t, "windowsVirtualKeyCode": 27,
+                    "key": "Escape", "code": "Escape"}, timeout=6000)
+            raise CDPError(f"项目列表里没有以「{want}」开头的项")
+        time.sleep(0.8)
+        return {"project": hit, "changed": True, "before": before}
+
     def ensure_new_page(self, mode: str = "work", wait: int = 25) -> dict:
         """确保停在一个指定模式的「新建」页上。
 
@@ -744,7 +971,8 @@ class DoubaoCDP:
     def ask(self, question: str, timeout: int = 300,
             wait_settle: int = 6, conversation_id: str = None,
             cancel_check=None, mode: str = None,
-            model: str = None, files=None) -> str:
+            model: str = None, files=None,
+            env: str = None, permission: str = None, project: str = None) -> str:
         """
         发一条消息并等待回复
 
@@ -762,6 +990,9 @@ class DoubaoCDP:
                给了就在发送前点开模型菜单选一次，选不中直接报错，不猜。
         files: 可选，本地文件路径列表，先作为附件塞进输入框再提问
                （图片/PDF/Word/Excel/代码等，格式以客户端的 accept 列表为准）
+        env: 可选，执行环境 "local" / "cloud"，或设备名。只在新建页有效。
+        permission: 可选，权限档位 "ask" / "auto" / "all"。只在新建页有效。
+        project: 可选，把这条任务归到哪个项目下。只在新建页有效。
         """
         if not self.ws:
             self.connect()
@@ -771,6 +1002,15 @@ class DoubaoCDP:
             self.open_conversation(conversation_id)
         elif mode:
             self.ensure_new_page(mode)
+
+        # 这几项都是新建页上的胶囊，顺序有讲究：项目会改工作目录，
+        # 环境可能换一台机器，权限跟着环境走，模型最后按当前环境再挑。
+        if project and not conversation_id:
+            self.last_project = self.set_project(project)
+        if env and not conversation_id:
+            self.last_env = self.set_env(env)
+        if permission and not conversation_id:
+            self.last_permission = self.set_permission(permission)
 
         if model:
             self.select_model(model)

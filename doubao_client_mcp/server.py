@@ -41,7 +41,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 from .cdp_client import DoubaoCDP, CDPError, CancelledError, DEFAULT_CDP_PORT, CLIENT_EXE
 
-SERVER_VERSION = "1.5.0"
+SERVER_VERSION = "1.6.0"
 
 # 本服务真实支持的协议版本，从新到旧。握手时：客户端报的版本在表里就回它，
 # 不在表里就回我们的最高版本，由客户端决定要不要继续——不能把客户端的版本原样抄回去。
@@ -111,6 +111,27 @@ TOOLS = [
                         "「DeepSeek V4.1 Flash」「Kimi K3.1 Pro」「自动」。"
                         "先调 doubao_models 拿可选列表；选不中会明确报错，不会静默用别的模型。"
                         "不传就跟随客户端当前设置。"
+                    )
+                },
+                "project": {
+                    "type": "string",
+                    "description": (
+                        "可选，把这条任务归到哪个项目下（侧边栏那套项目分组，按名字前缀匹配）。"
+                        "只在新建时有效，传了 conversation_id 就忽略。"
+                    )
+                },
+                "env": {
+                    "type": "string",
+                    "description": (
+                        "可选，执行环境：local（本地电脑，默认）/ cloud（云电脑）/ 设备名。"
+                        "只在新建时有效。切云电脑要等实例起来，会比较慢。"
+                    )
+                },
+                "permission": {
+                    "type": "string",
+                    "description": (
+                        "可选，文件与联网权限档位：ask（始终询问）/ auto（按需确认）/ "
+                        "all（全部允许）。只在新建时有效。不给就跟随客户端上次的选择。"
                     )
                 },
                 "files": {
@@ -240,7 +261,8 @@ TOOLS = [
 
 def tool_doubao_ask(question: str, timeout: int = 300,
                     conversation_id: str = "", cancel=None,
-                    mode: str = "work", model: str = "", files=None) -> dict:
+                    mode: str = "work", model: str = "", files=None,
+                    env: str = "", permission: str = "", project: str = "") -> dict:
     try:
         with DoubaoCDP() as db:
             ans = db.ask(question, timeout=timeout,
@@ -248,16 +270,25 @@ def tool_doubao_ask(question: str, timeout: int = 300,
                          cancel_check=cancel,
                          mode=(None if conversation_id else mode),
                          model=(model or None),
-                         files=files or None)
+                         files=files or None,
+                         env=(env or None),
+                         permission=(permission or None),
+                         project=(project or None))
             conv = db.current_conversation()
             arts = getattr(db, "last_artifacts", []) or []
             atts = getattr(db, "last_attachments", None)
+            env_now = getattr(db, "last_env", None)
+            perm_now = getattr(db, "last_permission", None)
+            proj_now = getattr(db, "last_project", None)
         dirs = {os.path.dirname(a["path"]) for a in arts}
         return {
             "ok": True,
             "answer": ans,
             "mode": mode if not conversation_id else None,
             "model": model or None,
+            "env": env_now,
+            "permission": perm_now,
+            "project": proj_now,
             "attachments": atts,
             "conversation_id": conv.get("conversation_id"),
             "conversation_title": conv.get("title"),
@@ -377,7 +408,8 @@ DISPATCH = {
     "doubao_ask": lambda a, c=None: tool_doubao_ask(
         a.get("question", ""), int(a.get("timeout", 300)),
         a.get("conversation_id", ""), c, a.get("mode", "work"),
-        a.get("model", ""), a.get("files") or []),
+        a.get("model", ""), a.get("files") or [],
+        a.get("env", ""), a.get("permission", ""), a.get("project", "")),
     "doubao_ask_file": lambda a, c=None: tool_doubao_ask_file(
         a.get("question", ""), a.get("path", ""), int(a.get("timeout", 600)),
         a.get("conversation_id", ""), c),
