@@ -15,6 +15,7 @@
   doubao_conversations(limit, keyword)   列出侧边栏会话（拿 conversation_id）
   doubao_conversation()                  当前正在哪个会话
   doubao_models()                        列出可选模型
+  doubao_wait(conversation_id, timeout)  等一个还在跑的任务收尾
   doubao_status()                        检查可用性
   doubao_launch()                        启动客户端（带 CDP 端口）
 
@@ -39,9 +40,10 @@ for _stream in (sys.stdout, sys.stderr):
     except Exception:
         pass
 
-from .cdp_client import DoubaoCDP, CDPError, CancelledError, DEFAULT_CDP_PORT, CLIENT_EXE
+from .cdp_client import (DoubaoCDP, CDPError, CancelledError, StillRunning,
+                         DEFAULT_CDP_PORT, CLIENT_EXE)
 
-SERVER_VERSION = "1.6.0"
+SERVER_VERSION = "1.7.0"
 
 # 本服务真实支持的协议版本，从新到旧。握手时：客户端报的版本在表里就回它，
 # 不在表里就回我们的最高版本，由客户端决定要不要继续——不能把客户端的版本原样抄回去。
@@ -229,6 +231,27 @@ TOOLS = [
         }
     },
     {
+        "name": "doubao_wait",
+        "description": (
+            "等一个还在跑的任务收尾，不发新消息。doubao_ask 返回 status=running 时，"
+            "用它带着 conversation_id 接着等；跑完返回 answer 和 artifacts。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "conversation_id": {
+                    "type": "string",
+                    "description": "要等的会话 ID；不传就等当前打开的会话"
+                },
+                "timeout": {
+                    "type": "integer",
+                    "description": "最多等多少秒，默认 600",
+                    "default": 600
+                }
+            }
+        }
+    },
+    {
         "name": "doubao_status",
         "description": "检查豆包客户端是否可调用（CDP 端口、登录态、输入框是否就绪）",
         "inputSchema": {
@@ -281,9 +304,16 @@ def tool_doubao_ask(question: str, timeout: int = 300,
             perm_now = getattr(db, "last_permission", None)
             proj_now = getattr(db, "last_project", None)
         dirs = {os.path.dirname(a["path"]) for a in arts}
+        note = None
+        if not ans and arts:
+            note = "工作模式这轮没有聊天正文，结果就在 artifacts 里"
+        elif not ans and not arts:
+            note = "没取到正文，也没发现新文件；可以 doubao_wait 再看一眼"
         return {
             "ok": True,
+            "status": "done",
             "answer": ans,
+            "note": note,
             "mode": mode if not conversation_id else None,
             "model": model or None,
             "env": env_now,
@@ -295,6 +325,36 @@ def tool_doubao_ask(question: str, timeout: int = 300,
             "artifacts": arts,
             "artifact_dir": dirs.pop() if len(dirs) == 1 else None,
         }
+    except CancelledError:
+        raise
+    except StillRunning as e:
+        # 工作模式跑长任务是常态，超时不该是「失败」：
+        # 把进度、已落盘产物、会话 ID 都交出去，让调用方接着等
+        return {
+            "ok": False,
+            "status": "running",
+            "error": str(e),
+            "progress": e.progress,
+            "artifacts": e.artifacts,
+            "artifact_dir": (os.path.dirname(e.artifacts[0]["path"])
+                             if e.artifacts else None),
+            "conversation_id": e.conversation_id,
+            "partial_answer": e.answer,
+            "hint": "任务还在跑。用 doubao_wait(conversation_id=...) 接着等，"
+                    "或把 timeout 调大重发（重发会在同一会话里再问一遍，慎用）",
+        }
+    except CDPError as e:
+        return {"ok": False, "error": str(e), "hint": _hint()}
+    except Exception as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint()}
+
+
+def tool_doubao_wait(conversation_id: str = "", timeout: int = 600) -> dict:
+    try:
+        with DoubaoCDP() as db:
+            res = db.wait_for_answer(
+                conversation_id=(conversation_id or None), timeout=timeout)
+        return {"ok": True, **res}
     except CancelledError:
         raise
     except CDPError as e:
@@ -417,6 +477,8 @@ DISPATCH = {
         int(a.get("limit", 20)), a.get("keyword", "")),
     "doubao_conversation": lambda a, c=None: tool_doubao_conversation(),
     "doubao_models": lambda a, c=None: tool_doubao_models(),
+    "doubao_wait": lambda a, c=None: tool_doubao_wait(
+        a.get("conversation_id", ""), int(a.get("timeout", 600))),
     "doubao_status": lambda a, c=None: tool_doubao_status(),
     "doubao_launch": lambda a, c=None: tool_doubao_launch(int(a.get("port", DEFAULT_CDP_PORT))),
 }

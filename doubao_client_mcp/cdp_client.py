@@ -83,6 +83,24 @@ class CancelledError(CDPError):
     """
 
 
+class StillRunning(CDPError):
+    """等到超时，但任务还在跑（工作模式常见）。
+
+    带上进度、已落盘的产物和会话 ID，服务端把这几个字段原样返回，
+    调用方可以拿 conversation_id 再接 doubao_wait 等它跑完，
+    而不是像普通错误那样两眼一抹黑。
+    """
+
+    def __init__(self, message: str, progress: dict = None,
+                 artifacts: list = None, conversation_id: str = "",
+                 answer: str = ""):
+        super().__init__(message)
+        self.progress = progress or {}
+        self.artifacts = artifacts or []
+        self.conversation_id = conversation_id or ""
+        self.answer = answer or ""
+
+
 class DoubaoCDP:
     """连接豆包客户端"""
 
@@ -99,6 +117,7 @@ class DoubaoCDP:
         self.last_env = None
         self.last_permission = None
         self.last_project = None
+        self._art_baseline = {}
 
     # ---------- 连接管理 ----------
 
@@ -869,7 +888,60 @@ class DoubaoCDP:
     })()
     """
 
-    def collect_artifacts(self, since_ts: float = 0, limit: int = 20) -> list:
+    def _snapshot_chats(self) -> dict:
+        """记下今天产物目录里已有哪些文件（path -> mtime）。
+
+        兜底扫描是根据目录猜产物的，不设基线会把别的会话今天写的文件
+        算到这一轮头上（实测踩过：new-chat-4、new-chat-7 的旧产物全被带回）。
+        """
+        root = self._chats_root()
+        snap = {}
+        if not os.path.isdir(root):
+            return snap
+        for dirpath, _dirs, files in os.walk(root):
+            for fn in files:
+                if not fn.lower().endswith(self._ART_EXT):
+                    continue
+                p = os.path.join(dirpath, fn)
+                try:
+                    snap[os.path.normcase(p)] = os.path.getmtime(p)
+                except OSError:
+                    continue
+        return snap
+
+    @staticmethod
+    def _chats_root() -> str:
+        return os.path.join(os.path.expanduser("~"), "Doubao", "chats",
+                            time.strftime("%Y-%m-%d"))
+
+    def task_state(self) -> dict:
+        """读界面上的「还在跑吗」。
+
+        工作模式不给聊天正文，只给一串步骤标签和一个「已处理 X 分 X 秒」计时器。
+        实测计时器只在任务进行中出现，跑完就消失，所以拿它当唯一判据；
+        不要去匹配「处理中」这类词——历史消息和侧边栏标题都可能带，会永远判成在跑。
+        """
+        if not self.ws:
+            self.connect()
+        raw = self.ev("""(() => {
+          const b = document.body.innerText || '';
+          const m = b.match(/已处理\\s*(\\d+)\\s*分\\s*(\\d+)\\s*秒/);
+          const secs = m ? (+m[1]) * 60 + (+m[2]) : null;
+          const ph = (b.match(/继续处理任务中|正在写入文件|正在分析|正在生成/) || [''])[0];
+          return JSON.stringify({timer: m ? m[0] : '', seconds: secs, phase: ph});
+        })()""", timeout=8000)
+        try:
+            st = json.loads(raw) if raw else {}
+        except Exception:
+            st = {}
+        st["working"] = bool(st.get("timer"))
+        st.setdefault("timer", "")
+        st.setdefault("phase", "")
+        st.setdefault("seconds", None)
+        return st
+
+    def collect_artifacts(self, since_ts: float = 0, limit: int = 20,
+                          baseline: dict = None) -> list:
         """收集本轮任务产出的文件。
 
         两条来源：
@@ -878,7 +950,8 @@ class DoubaoCDP:
               （工作模式确实把产物写在这里，实测 2026-11-25/new-chat-1 下有多个 .md）
 
         只认白名单后缀 + 必须真实存在 + 修改时间晚于本次任务开始，
-        避免把面板里残留的旧产物算成这一轮的。
+        并且要排除 baseline 里已存在的文件（baseline 是任务开始时的快照，
+        不加这个会把别的会话今天写的文件算进来）。
         """
         paths = []
         try:
@@ -887,8 +960,7 @@ class DoubaoCDP:
         except Exception:
             paths = []
 
-        root = os.path.join(os.path.expanduser("~"), "Doubao", "chats",
-                            time.strftime("%Y-%m-%d"))
+        root = self._chats_root()
         if os.path.isdir(root):
             for dirpath, _dirs, files in os.walk(root):
                 for fn in files:
@@ -911,6 +983,11 @@ class DoubaoCDP:
                 continue
             if since_ts and mt < since_ts - 120:
                 continue
+            if baseline is not None:
+                old = baseline.get(os.path.normcase(local))
+                # 任务开始前就有、而且没被改过 → 不是这轮的产物
+                if old is not None and abs(old - mt) < 1e-6:
+                    continue
             seen.add(p)
             out.append({
                 "path": local,
@@ -961,13 +1038,79 @@ class DoubaoCDP:
         """剥元信息 + 顺手把产物收集好，放在 self.last_artifacts"""
         ans = self._extract_reply(text, question)
         try:
-            self.last_artifacts = self.collect_artifacts(since_ts=start)
+            self.last_artifacts = self.collect_artifacts(
+                since_ts=start, baseline=self._art_baseline)
         except Exception:
             self.last_artifacts = []
         return ans
 
-    # ---------- 核心：发消息 ----------
+    def wait_for_answer(self, conversation_id: str = None, timeout: int = 600,
+                        poll: int = 2) -> dict:
+        """等会话里正在跑的任务结束，返回结果（不发送任何新消息）。
 
+        工作模式跑长任务时聊天区可能一直没有正文，所以完成判据是
+        「步骤标签停了 + 有输出」：连续 3 轮不在跑，且出现了新产物或新正文。
+        """
+        if not self.ws:
+            self.connect()
+        if conversation_id:
+            self.open_conversation(conversation_id)
+        try:
+            conv = self.current_conversation()
+        except Exception:
+            conv = {}
+        baseline = self._snapshot_chats()
+        start = time.time()
+        quiet = 0
+        state = {}
+
+        def latest_answer() -> str:
+            # 只有一个节点说明回复还没出（那一个是提问气泡），别把问题当答案
+            nodes = self._nodes()
+            if len(nodes) < 2:
+                return ""
+            return self._extract_reply(max(nodes, key=lambda n: n["i"])["t"], "")
+
+        while time.time() - start < timeout:
+            time.sleep(poll)
+            state = self.task_state()
+            quiet = 0 if state.get("working") else quiet + 1
+            text = latest_answer()
+            if quiet >= 3 and text:
+                arts = self.collect_artifacts(since_ts=start, baseline=baseline)
+                return {
+                    "status": "done",
+                    "answer": self._extract_reply(text, ""),
+                    "artifacts": arts,
+                    "progress": state,
+                    "conversation_id": conv.get("conversation_id"),
+                    "conversation_title": conv.get("title"),
+                    "waited": round(time.time() - start, 1),
+                }
+            if quiet >= 4 and not text:
+                arts = self.collect_artifacts(since_ts=start, baseline=baseline)
+                if arts:
+                    return {
+                        "status": "done",
+                        "answer": "",
+                        "artifacts": arts,
+                        "progress": state,
+                        "conversation_id": conv.get("conversation_id"),
+                        "conversation_title": conv.get("title"),
+                        "waited": round(time.time() - start, 1),
+                    }
+        arts = self.collect_artifacts(since_ts=start, baseline=baseline)
+        return {
+            "status": "running",
+            "answer": "",
+            "artifacts": arts,
+            "progress": state,
+            "conversation_id": conv.get("conversation_id"),
+            "conversation_title": conv.get("title"),
+            "waited": round(time.time() - start, 1),
+        }
+
+    # ---------- 核心：发消息 ----------
     def ask(self, question: str, timeout: int = 300,
             wait_settle: int = 6, conversation_id: str = None,
             cancel_check=None, mode: str = None,
@@ -1022,6 +1165,11 @@ class DoubaoCDP:
             raise CancelledError("请求在发送前被取消")
 
         self.last_artifacts = []
+        # 产物判定的基线：此刻目录里已有的文件都不算这轮的产出
+        try:
+            self._art_baseline = self._snapshot_chats()
+        except Exception:
+            self._art_baseline = {}
 
         # 1. 不做基线快照了：整段历史在路由切换/重渲染时会被重建，
         #    data-* 标记和文本快照都会失效（实测切会话时正是这样把旧回答当成了新回答）。
@@ -1094,6 +1242,7 @@ class DoubaoCDP:
         start = time.time()
         prev_sig = None
         stable_rounds = 0
+        quiet_rounds = 0
         best_text = ""
         seen_question = False
 
@@ -1109,7 +1258,23 @@ class DoubaoCDP:
                 raise CancelledError("请求被调用方取消")
             text, seen = self._pick_answer(self._nodes(), question)
             seen_question = seen_question or seen
+            # 工作模式跑长任务时，聊天区可以长时间一个字都没有，
+            # 只在右边写文件、中间刷步骤标签。所以要单独看「还在跑吗」。
+            state = self.task_state()
+            quiet_rounds = 0 if state.get("working") else quiet_rounds + 1
+
             if not text:
+                # 没有正文但任务已经静下来、而且确实写了文件 → 这就是做完了
+                if quiet_rounds >= 3:
+                    arts = []
+                    try:
+                        arts = self.collect_artifacts(
+                            since_ts=start, baseline=self._art_baseline)
+                    except Exception:
+                        arts = []
+                    if arts:
+                        self.last_artifacts = arts
+                        return self._finish_answer("", question, start)
                 continue
 
             if text == prev_sig:
@@ -1119,19 +1284,39 @@ class DoubaoCDP:
                 prev_sig = text
                 best_text = text
 
-            # 连续 3 轮不变（约 6 秒）→ 认为流式输出结束
+            # 连续 3 轮不变（约 6 秒）→ 这轮输出停了。
+            # 但如果任务还在跑（步骤标签还在刷），这多半只是中间小结，继续等。
             if stable_rounds >= 3:
+                if state.get("working"):
+                    stable_rounds = 0
+                    continue
                 time.sleep(wait_settle)
                 final, _ = self._pick_answer(self._nodes(), question)
                 return self._finish_answer(final or best_text, question, start)
 
-        if best_text:
-            return self._finish_answer(best_text, question, start)
+        # 超时不等于失败：工作模式经常要跑好几分钟，
+        # 把进度、已产出的文件和会话 ID 都带出去，调用方可以接着等
+        arts = []
+        try:
+            arts = self.collect_artifacts(since_ts=start, baseline=self._art_baseline)
+            self.last_artifacts = arts
+        except Exception:
+            arts = []
+        try:
+            state = self.task_state()
+            conv = self.current_conversation()
+            cid = conv.get("conversation_id") or ""
+        except Exception:
+            state, cid = {}, ""
         if not seen_question:
             raise CDPError(
                 "发送后未在界面上找到本轮提问气泡，消息可能没有发出去"
                 "（检查输入框焦点、登录态或界面是否被切换）")
-        raise CDPError(f"等待回复超时（{timeout} 秒），提问已发出但未捕获到回答")
+        raise StillRunning(
+            f"等待超时（{timeout} 秒），任务还在跑（{state.get('timer') or '无计时'}）。"
+            f"用 conversation_id 接 doubao_wait 继续等，或调大 timeout",
+            progress=state, artifacts=arts,
+            conversation_id=cid, answer=best_text)
 
     _PICK_JS = """
     const pick = () => {

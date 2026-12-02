@@ -10,13 +10,14 @@
 - 本项目只用客户端自身的 CDP 调试端口，在真实客户端界面里输入并发送，再把回复文本取出来。
 - 网页版跑在云端沙箱，读不到本机文件；只有桌面客户端是本机进程，才能读本地路径。
 
-## 提供的工具（MCP over stdio，共 7 个）
+## 提供的工具（MCP over stdio，共 8 个）
 
 - `doubao_ask(question: str, mode?: "work"|"chat", model?: str, files?: list[str], env?: str, permission?: str, project?: str, conversation_id?: str) -> str` — 提问并返回回复正文；常见耗时 10–30 秒。默认新建**工作模式（办公任务）**：带文档编辑器、产物面板和本机文件权限；`mode="chat"` 才是普通对话。传 `conversation_id` 时在该会话继续，`mode`/`env`/`permission`/`project` 被忽略。`files` 是本地文件绝对路径，会真作为附件发进对话；`env` 取 local/cloud/设备名，`permission` 取 ask/auto/all，`project` 按名字前缀归组，三者只在新建时生效；工作模式新落盘的文件在返回值 `artifacts`（path/size/mtime）和 `artifact_dir` 里。
 - `doubao_ask_file(question: str, path: str) -> str` — 传本地文件或目录路径，由豆包自己读取；实测 3–5 分钟。
 - `doubao_conversations(limit?: int, keyword?: str) -> list` — 列出侧边栏会话（标题 + conversation_id），只读，不切界面。
 - `doubao_conversation() -> dict` — 查当前打开的是哪个会话。
 - `doubao_models() -> list` — 列出可选模型（带价格倍率标签），名字可直接传给 `model`。
+- `doubao_wait(conversation_id?: str, timeout?: int) -> dict` — 等一个还在跑的任务收尾，不发新消息；`doubao_ask` 返回 `status=running` 时用它接着等。
 - `doubao_status() -> dict` — 检查客户端是否在运行、CDP 是否可用。
 - `doubao_launch() -> dict` — 启动豆包客户端。
 
@@ -32,7 +33,7 @@
 - 附件支持发进对话（`files`）；回复里的图片/卡片拿不到，只能靠工作模式回传落盘文件。
 - 模型能切（`model`，按会话生效），深度思考、联网开关、技能/插件仍跟随客户端当前设置。
 - 没有流式输出。取消时先试着点停止按钮、找不到就发 Esc，停没停以界面为准，已生成的部分拿不到。
-- 工作模式在需求笼统时会反问澄清并停在那儿等选，调用方会一直等到超时。
+- 工作模式跑长任务时聊天区可能一直没有正文（结果直接写进文件）。`ask` 超时会返回 `status=running` 而不是报错，接 `doubao_wait` 继续等；重发同一个问题等于再问一遍。
 - 只返回文本，回复里的图片、卡片、引用链接不会带回。
 - 不能并发，并发会串消息。
 

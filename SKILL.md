@@ -75,7 +75,12 @@ md、代码等）。和 `ask_file` 的区别：这是**真的把文件发进对�
 
 **产物回传**：工作模式会把文件写在本机 `~\Doubao\chats\<日期>\new-chat[-N]\`，返回值里
 `artifacts` 给每个新文件的 `path` / `size` / `mtime`，同目录时 `artifact_dir` 给目录。
-只收本次任务开始之后落盘的文件，面板上残留的旧产物不算。要接着处理产物，直接拿这个路径。
+只收本次任务开始之后落盘的文件，面板上残留的旧产物和别的会话当天写的文件都不算。
+要接着处理产物，直接拿这个路径。
+
+**长任务**：工作模式常见 3–6 分钟，而且聊天区可能一直没正文（它把结果直接写进文件）。
+`ask` 超时不会报失败，而是返回 `{"ok": false, "status": "running", "progress": …, "conversation_id": …}`；
+拿这个 `conversation_id` 调 `doubao_wait` 接着等，别重发问题（重发会在同一会话里再问一遍）。
 
 ### doubao_conversations
 
@@ -110,6 +115,15 @@ md、代码等）。和 `ask_file` 的区别：这是**真的把文件发进对�
 - 支持目录（会列出并逐个分析）
 - 支持单个文件
 - 图片、PDF、Word、Excel、代码都能读
+
+### doubao_wait
+
+```json
+{"conversation_id": "可选，不传就等当前会话", "timeout": 600}
+```
+
+等一个还在跑的任务收尾，**不发新消息**。`doubao_ask` 返回 `status=running` 时用它接着等，
+跑完返回 `status=done` + `answer` + `artifacts`；还在跑就返回 `status=running`，可以再等一次。
 
 ### doubao_status
 
