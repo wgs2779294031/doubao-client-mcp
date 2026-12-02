@@ -41,7 +41,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 from .cdp_client import DoubaoCDP, CDPError, CancelledError, DEFAULT_CDP_PORT, CLIENT_EXE
 
-SERVER_VERSION = "1.4.0"
+SERVER_VERSION = "1.5.0"
 
 # 本服务真实支持的协议版本，从新到旧。握手时：客户端报的版本在表里就回它，
 # 不在表里就回我们的最高版本，由客户端决定要不要继续——不能把客户端的版本原样抄回去。
@@ -111,6 +111,16 @@ TOOLS = [
                         "「DeepSeek V4.1 Flash」「Kimi K3.1 Pro」「自动」。"
                         "先调 doubao_models 拿可选列表；选不中会明确报错，不会静默用别的模型。"
                         "不传就跟随客户端当前设置。"
+                    )
+                },
+                "files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "可选，本地文件绝对路径列表。发送前先作为附件塞进输入框"
+                        "（图片、PDF、Word、Excel、代码等，格式以客户端接受列表为准）。"
+                        "和 ask_file 的区别：这是真的把文件发进对话，"
+                        "ask_file 只是把路径写进问题里让豆包自己去读。"
                     )
                 },
                 "timeout": {
@@ -230,22 +240,29 @@ TOOLS = [
 
 def tool_doubao_ask(question: str, timeout: int = 300,
                     conversation_id: str = "", cancel=None,
-                    mode: str = "work", model: str = "") -> dict:
+                    mode: str = "work", model: str = "", files=None) -> dict:
     try:
         with DoubaoCDP() as db:
             ans = db.ask(question, timeout=timeout,
                          conversation_id=(conversation_id or None),
                          cancel_check=cancel,
                          mode=(None if conversation_id else mode),
-                         model=(model or None))
+                         model=(model or None),
+                         files=files or None)
             conv = db.current_conversation()
+            arts = getattr(db, "last_artifacts", []) or []
+            atts = getattr(db, "last_attachments", None)
+        dirs = {os.path.dirname(a["path"]) for a in arts}
         return {
             "ok": True,
             "answer": ans,
             "mode": mode if not conversation_id else None,
             "model": model or None,
+            "attachments": atts,
             "conversation_id": conv.get("conversation_id"),
             "conversation_title": conv.get("title"),
+            "artifacts": arts,
+            "artifact_dir": dirs.pop() if len(dirs) == 1 else None,
         }
     except CancelledError:
         raise
@@ -360,7 +377,7 @@ DISPATCH = {
     "doubao_ask": lambda a, c=None: tool_doubao_ask(
         a.get("question", ""), int(a.get("timeout", 300)),
         a.get("conversation_id", ""), c, a.get("mode", "work"),
-        a.get("model", "")),
+        a.get("model", ""), a.get("files") or []),
     "doubao_ask_file": lambda a, c=None: tool_doubao_ask_file(
         a.get("question", ""), a.get("path", ""), int(a.get("timeout", 600)),
         a.get("conversation_id", ""), c),

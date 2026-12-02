@@ -62,7 +62,22 @@ def main() -> int:
         bad += 1
         print(f"FAIL 非法模式抛了别的异常: {type(e).__name__}: {e}")
 
-    print(f"\n{len(CASES) + 1 - bad}/{len(CASES) + 1} 通过")
+    # 附件校验也要在连 CDP 之前完成
+    try:
+        DoubaoCDP().attach_files([r"Z:\肯定不存在\a.png"])
+        bad += 1
+        print("FAIL 不存在的附件没有被拒绝")
+    except CDPError as e:
+        if "附件不存在" in str(e):
+            print("ok   不存在的附件被拒绝（未连接客户端）")
+        else:
+            bad += 1
+            print(f"FAIL 附件报错不对: {e}")
+    except Exception as e:
+        bad += 1
+        print(f"FAIL 附件校验抛了别的异常: {type(e).__name__}: {e}")
+
+    print(f"\n{len(CASES) + 2 - bad}/{len(CASES) + 2} 通过")
     return 1 if bad else 0
 
 

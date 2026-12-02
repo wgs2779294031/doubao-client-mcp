@@ -12,7 +12,7 @@
 
 ## 提供的工具（MCP over stdio，共 7 个）
 
-- `doubao_ask(question: str, mode?: "work"|"chat", model?: str, conversation_id?: str) -> str` — 提问并返回回复正文；常见耗时 10–30 秒。默认新建**工作模式（办公任务）**：带文档编辑器、产物面板和本机文件权限；`mode="chat"` 才是普通对话。传 `conversation_id` 时在该会话继续，`mode` 被忽略。
+- `doubao_ask(question: str, mode?: "work"|"chat", model?: str, files?: list[str], conversation_id?: str) -> str` — 提问并返回回复正文；常见耗时 10–30 秒。默认新建**工作模式（办公任务）**：带文档编辑器、产物面板和本机文件权限；`mode="chat"` 才是普通对话。传 `conversation_id` 时在该会话继续，`mode` 被忽略。`files` 是本地文件绝对路径，会真作为附件发进对话；工作模式新落盘的文件在返回值 `artifacts`（path/size/mtime）和 `artifact_dir` 里。
 - `doubao_ask_file(question: str, path: str) -> str` — 传本地文件或目录路径，由豆包自己读取；实测 3–5 分钟。
 - `doubao_conversations(limit?: int, keyword?: str) -> list` — 列出侧边栏会话（标题 + conversation_id），只读，不切界面。
 - `doubao_conversation() -> dict` — 查当前打开的是哪个会话。
@@ -29,9 +29,10 @@
 - 不能导出历史消息正文：`doubao_conversations` 只返回侧边栏里的标题和 ID，且只覆盖已加载的部分。
 - 会话不在侧边栏时，切换走 `Page.navigate` 兜底，可靠性未逐一验证；失败会明确报超时。
 - 不会主动新建会话，多次调用会累积在同一串对话上下文里。
-- 不能上传附件：`ask_file` 是把本机路径写进问题让豆包自己去读，不是把文件发进对话。
-- 不能切模型、深度思考、联网开关、技能/插件，完全跟随客户端当前设置。
-- 没有流式输出，不能中途取消，只能等整段回复或超时。
+- 附件支持发进对话（`files`）；回复里的图片/卡片拿不到，只能靠工作模式回传落盘文件。
+- 模型能切（`model`，按会话生效），深度思考、联网开关、技能/插件仍跟随客户端当前设置。
+- 没有流式输出。取消时先试着点停止按钮、找不到就发 Esc，停没停以界面为准，已生成的部分拿不到。
+- 工作模式在需求笼统时会反问澄清并停在那儿等选，调用方会一直等到超时。
 - 只返回文本，回复里的图片、卡片、引用链接不会带回。
 - 不能并发，并发会串消息。
 

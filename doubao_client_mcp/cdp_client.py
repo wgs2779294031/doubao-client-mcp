@@ -558,12 +558,193 @@ class DoubaoCDP:
             raise CDPError(f"切到{mode}模式失败，客户端界面可能改版了")
         return {"mode": mode, "url": self.ev("location.href", timeout=6000)}
 
+    # ---------- 附件上传 ----------
+
+    def attach_files(self, paths, wait: int = 20) -> dict:
+        """把本地文件塞进输入框的附件区。
+
+        实测：客户端有两个隐藏的 input[type=file]，其中
+        [data-testid="upload-file-input"] 是给对话用的（multiple，accept 覆盖
+        文档/图片/音频/代码）。CDP 的 DOM.setFileInputFiles 可以直接给它赋值，
+        不弹系统文件选择框，也不需要拖拽。
+
+        返回 accepted 列表和界面上的附件数量，数量对不上就抛错——
+        不能出现"函数返回成功但附件没进去"。
+        """
+        paths = [os.path.abspath(str(p)) for p in (paths or []) if p]
+        missing = [p for p in paths if not os.path.exists(p)]
+        if missing:
+            raise CDPError(f"附件不存在: {', '.join(missing)}")
+        if not paths:
+            return {"attached": [], "count": 0}
+        if not self.ws:
+            self.connect()
+
+        doc = self._call("DOM.getDocument", {"depth": 0}, timeout=15000)
+        root = ((doc.get("result") or {}).get("root") or {}).get("nodeId")
+        if not root:
+            raise CDPError("拿不到 DOM 根节点，客户端可能还没加载完")
+        node = self._call("DOM.querySelector", {
+            "nodeId": root,
+            "selector": '[data-testid="upload-file-input"]',
+        }, timeout=15000)
+        node_id = (node.get("result") or {}).get("nodeId")
+        if not node_id:
+            raise CDPError("找不到上传用的 file input（[data-testid=upload-file-input]），"
+                           "客户端界面可能改版了")
+        self._call("DOM.setFileInputFiles", {"files": paths, "nodeId": node_id},
+                   timeout=30000)
+
+        # 等界面真的把附件挂上去：input 的 files 变了不代表上传完成。
+        # 判据是输入区文本里出现了每个文件名，数元素个数会被重复节点骗。
+        deadline = time.time() + max(5, wait)
+        pending = {os.path.basename(p) for p in paths}
+        while time.time() < deadline:
+            time.sleep(0.8)
+            try:
+                shown = self.ev(
+                    "(() => {const el = document.querySelector('[data-testid=\"chat_input\"]')"
+                    " || document.body; return (el.innerText || '');})()", timeout=5000) or ""
+            except CDPError:
+                continue
+            pending = {n for n in pending if n not in shown}
+            if not pending:
+                break
+        if pending:
+            raise CDPError(f"附件没挂上：{', '.join(sorted(pending))}。"
+                           f"可能格式不在客户端 accept 列表里，或上传被拒")
+        return {"attached": paths, "count": len(paths)}
+
+    # ---------- 产物文件 ----------
+
+    _ART_EXT = (".md", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt",
+                ".pdf", ".csv", ".txt", ".html", ".png", ".jpg", ".jpeg",
+                ".svg", ".json", ".zip")
+
+    # 右侧面板里的文件名/路径藏在属性里，实测是绝对路径：
+    #   data-file-name="C:/Users/xx/Doubao/chats/2026-11-25/new-chat-1/xxx.md"
+    _ART_JS = r"""
+    (() => {
+      const attrs = ['data-file-name', 'download', 'title', 'data-path'];
+      const found = Object.create(null);
+      const root = document.querySelector('[data-testid="right-panel-container"]')
+                || document.querySelector('[data-testid="samantha_layout_right_side"]')
+                || document.body;
+      root.querySelectorAll('*').forEach(e => {
+        for (const a of attrs) {
+          const v = e.getAttribute(a);
+          if (!v) continue;
+          const m = v.match(/[A-Za-z]:[\\/][^"'<>|?*\n]+/);
+          if (m) found[m[0].replace(/\\/g, '/')] = 1;
+        }
+      });
+      return JSON.stringify(Object.keys(found));
+    })()
+    """
+
+    def collect_artifacts(self, since_ts: float = 0, limit: int = 20) -> list:
+        """收集本轮任务产出的文件。
+
+        两条来源：
+          1) 右侧面板/文档区元素属性里的绝对路径
+          2) 兜底扫 %USERPROFILE%\\Doubao\\chats\\<今天>\\ 下写过的文件
+              （工作模式确实把产物写在这里，实测 2026-11-25/new-chat-1 下有多个 .md）
+
+        只认白名单后缀 + 必须真实存在 + 修改时间晚于本次任务开始，
+        避免把面板里残留的旧产物算成这一轮的。
+        """
+        paths = []
+        try:
+            raw = self.ev(self._ART_JS, timeout=10000)
+            paths = json.loads(raw) if raw else []
+        except Exception:
+            paths = []
+
+        root = os.path.join(os.path.expanduser("~"), "Doubao", "chats",
+                            time.strftime("%Y-%m-%d"))
+        if os.path.isdir(root):
+            for dirpath, _dirs, files in os.walk(root):
+                for fn in files:
+                    paths.append(os.path.join(dirpath, fn))
+
+        out, seen = [], set()
+        for p in paths:
+            p = str(p).replace("\\", "/")
+            if not p.lower().endswith(self._ART_EXT):
+                continue
+            if p in seen:
+                continue
+            local = p.replace("/", os.sep)
+            if not os.path.exists(local):
+                continue
+            try:
+                mt = os.path.getmtime(local)
+                size = os.path.getsize(local)
+            except OSError:
+                continue
+            if since_ts and mt < since_ts - 120:
+                continue
+            seen.add(p)
+            out.append({
+                "path": local,
+                "name": os.path.basename(local),
+                "size": size,
+                "mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mt)),
+            })
+        out.sort(key=lambda x: x["mtime"], reverse=True)
+        return out[:limit]
+
+    def stop_generation(self) -> dict:
+        """尽力停掉当前正在生成的回复。
+
+        实测结论：生成中的停止按钮**没有 data-testid 也没有 aria-label**
+        （有 testid 的 chat_input_send_button 在生成时反而是隐藏的），
+        所以这里不赌单一选择器，按顺序试：
+          1) 可见元素里 aria 或短文本含「停止 / 中断 / 终止」的，点它
+          2) 找不到就发 Esc（多数客户端把它绑成中止）
+        返回用了哪种方式，方便调用方判断是不是真的停了。
+        """
+        if not self.ws:
+            self.connect()
+        clicked = self._click_rect(
+            "(() => {"
+            "const hit = [...document.querySelectorAll('*')].find(e => {"
+            "  if (e.offsetParent === null) return false;"
+            "  const a = e.getAttribute('aria-label') || '';"
+            "  const t = (e.innerText || '').trim();"
+            "  if (!/停止|中断|终止/.test(a) && !(t && t.length < 8 && /停止|中断|终止/.test(t))) return false;"
+            "  const r = e.getBoundingClientRect();"
+            "  return r.width > 0 && r.height > 0;"
+            "});"
+            "if (!hit) return '';"
+            "const r = hit.getBoundingClientRect();"
+            "return JSON.stringify({x: Math.round(r.x + r.width / 2),"
+            " y: Math.round(r.y + r.height / 2)});"
+            "})()")
+        if clicked:
+            return {"stopped": True, "method": "click"}
+        for t in ("keyDown", "keyUp"):
+            self._call("Input.dispatchKeyEvent", {
+                "type": t, "windowsVirtualKeyCode": 27,
+                "key": "Escape", "code": "Escape"}, timeout=6000)
+        return {"stopped": True, "method": "escape",
+                "note": "没找到停止按钮，已发 Esc；是否真的停下以界面为准"}
+
+    def _finish_answer(self, text: str, question: str, start: float) -> str:
+        """剥元信息 + 顺手把产物收集好，放在 self.last_artifacts"""
+        ans = self._extract_reply(text, question)
+        try:
+            self.last_artifacts = self.collect_artifacts(since_ts=start)
+        except Exception:
+            self.last_artifacts = []
+        return ans
+
     # ---------- 核心：发消息 ----------
 
     def ask(self, question: str, timeout: int = 300,
             wait_settle: int = 6, conversation_id: str = None,
             cancel_check=None, mode: str = None,
-            model: str = None) -> str:
+            model: str = None, files=None) -> str:
         """
         发一条消息并等待回复
 
@@ -579,6 +760,8 @@ class DoubaoCDP:
               给了 conversation_id 就忽略它——既有会话的类型是自带的。
         model: 可选，模型名（如「豆包 2.1 Pro」「DeepSeek V4.1 Flash」「自动」）。
                给了就在发送前点开模型菜单选一次，选不中直接报错，不猜。
+        files: 可选，本地文件路径列表，先作为附件塞进输入框再提问
+               （图片/PDF/Word/Excel/代码等，格式以客户端的 accept 列表为准）
         """
         if not self.ws:
             self.connect()
@@ -592,8 +775,13 @@ class DoubaoCDP:
         if model:
             self.select_model(model)
 
+        if files:
+            self.last_attachments = self.attach_files(files)
+
         if cancel_check and cancel_check():
             raise CancelledError("请求在发送前被取消")
+
+        self.last_artifacts = []
 
         # 1. 不做基线快照了：整段历史在路由切换/重渲染时会被重建，
         #    data-* 标记和文本快照都会失效（实测切会话时正是这样把旧回答当成了新回答）。
@@ -672,6 +860,12 @@ class DoubaoCDP:
         while time.time() - start < timeout:
             time.sleep(2)
             if cancel_check and cancel_check():
+                # 取消不只是停止等待：顺手把界面上的生成也停掉，
+                # 否则豆包会在后台继续写完，白烧额度
+                try:
+                    self.last_stop = self.stop_generation()
+                except Exception as e:
+                    self.last_stop = {"stopped": False, "error": str(e)}
                 raise CancelledError("请求被调用方取消")
             text, seen = self._pick_answer(self._nodes(), question)
             seen_question = seen_question or seen
@@ -689,10 +883,10 @@ class DoubaoCDP:
             if stable_rounds >= 3:
                 time.sleep(wait_settle)
                 final, _ = self._pick_answer(self._nodes(), question)
-                return self._extract_reply(final or best_text, question)
+                return self._finish_answer(final or best_text, question, start)
 
         if best_text:
-            return self._extract_reply(best_text, question)
+            return self._finish_answer(best_text, question, start)
         if not seen_question:
             raise CDPError(
                 "发送后未在界面上找到本轮提问气泡，消息可能没有发出去"
