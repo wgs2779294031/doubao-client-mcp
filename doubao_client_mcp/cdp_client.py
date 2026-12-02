@@ -924,7 +924,8 @@ class DoubaoCDP:
         if not self.ws:
             self.connect()
         raw = self.ev("""(() => {
-          const b = document.body.innerText || '';
+          const box = document.querySelector('main') || document.body;
+          const b = box.innerText || '';
           const m = b.match(/已处理\\s*(\\d+)\\s*分\\s*(\\d+)\\s*秒/);
           const secs = m ? (+m[1]) * 60 + (+m[2]) : null;
           const ph = (b.match(/继续处理任务中|正在写入文件|正在分析|正在生成/) || [''])[0];
