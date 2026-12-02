@@ -50,6 +50,26 @@ def _find_client() -> str:
 
 CLIENT_EXE = _find_client()
 
+# 会话路径形如 doubao://doubao-chat/chat/384xxxxxxxxxxxxxx
+_CONV_PATH_RE = re.compile(r"/chat/([0-9A-Za-z_-]{4,})")
+
+# 这些是功能页，不是会话，别当成 conversation_id
+_NON_CONV_SLUGS = {
+    "workbench", "skills", "cron-jobs", "drive", "plugin",
+    "setting", "settings", "discover", "explore",
+}
+
+
+def conv_id_from_url(url: str):
+    """从 URL 里取会话 ID，取不到或不是会话页就返回 None"""
+    if not url:
+        return None
+    m = _CONV_PATH_RE.search(url)
+    if not m:
+        return None
+    cid = m.group(1)
+    return None if cid in _NON_CONV_SLUGS else cid
+
 
 class CDPError(RuntimeError):
     pass
@@ -200,19 +220,157 @@ class DoubaoCDP:
             self.close()
         return info
 
+    # ---------- 会话（conversation） ----------
+
+    def current_conversation(self) -> dict:
+        """当前打开的是哪个会话"""
+        href = self.ev("location.href", timeout=8000) or ""
+        title = self.ev("document.title", timeout=8000) or ""
+        return {
+            "conversation_id": conv_id_from_url(href),
+            "url": href,
+            "title": title.replace(" - 豆包", "").strip(),
+        }
+
+    # 侧边栏会话列表。优先锚定 conversation-list-v2-item，
+    # 拿不到时退化为全页扫 /chat/<id> 锚点。
+    _CONV_LIST_JS = r"""
+    (() => {
+      const seen = Object.create(null);
+      const out = [];
+      const add = (id, title) => {
+        if (!id || seen[id]) return;
+        seen[id] = 1;
+        out.push({
+          conversation_id: id,
+          title: (title || '').replace(/\s+/g, ' ').trim().slice(0, 80)
+        });
+      };
+      document.querySelectorAll('[data-testid="conversation-list-v2-item"]').forEach(el => {
+        const a = el.querySelector('a[href*="/chat/"]');
+        const m = a ? (a.getAttribute('href') || '').match(/\/chat\/([0-9A-Za-z_-]+)/) : null;
+        if (m) add(m[1], el.innerText);
+      });
+      if (!out.length) {
+        document.querySelectorAll('a[href*="/chat/"]').forEach(a => {
+          const m = (a.getAttribute('href') || '').match(/\/chat\/([0-9A-Za-z_-]+)/);
+          if (m) add(m[1], a.innerText);
+        });
+      }
+      return JSON.stringify(out);
+    })()
+    """
+
+    def list_conversations(self, limit: int = 20, keyword: str = "") -> list:
+        """列出侧边栏可见的会话（只读，不会切换界面）"""
+        if not self.ws:
+            self.connect()
+        raw = self.ev(self._CONV_LIST_JS, timeout=12000)
+        try:
+            items = json.loads(raw) if raw else []
+        except Exception:
+            items = []
+        items = [x for x in items
+                 if x.get("conversation_id") not in _NON_CONV_SLUGS]
+        if keyword:
+            k = str(keyword).strip()
+            items = [x for x in items if k in (x.get("title") or "")]
+        try:
+            limit = max(1, int(limit))
+        except Exception:
+            limit = 20
+        return items[:limit]
+
+    # 优先点侧边栏锚点：走 SPA 路由，不整页重载，最接近真人操作
+    _CLICK_CONV_JS = r"""
+    (() => {
+      const cid = "__CID__";
+      const a = document.querySelector('a[href="/chat/' + cid + '"]')
+             || document.querySelector('a[href$="/chat/' + cid + '"]');
+      if (a) { a.scrollIntoView({block: 'center'}); a.click(); return 'clicked'; }
+      const item = [...document.querySelectorAll('[data-testid="conversation-list-v2-item"]')]
+        .find(el => (el.innerText || '').indexOf(cid) >= 0);
+      if (item) { item.click(); return 'clicked-item'; }
+      return 'not-found';
+    })()
+    """
+
+    def _wait_conv(self, cid: str, wait: int) -> bool:
+        """等 URL 切到目标会话，并且输入框已就绪"""
+        deadline = time.time() + max(3, int(wait))
+        while time.time() < deadline:
+            time.sleep(0.6)
+            try:
+                href = self.ev("location.href", timeout=5000) or ""
+                if cid not in href:
+                    continue
+                if self.ev("document.querySelectorAll('[contenteditable=\"true\"]')"
+                           ".length > 0", timeout=5000):
+                    return True
+            except CDPError:
+                # 导航过程中执行上下文会被销毁，继续等
+                continue
+        return False
+
+    def open_conversation(self, conversation_id: str, wait: int = 25) -> dict:
+        """切到指定会话。三级降级：点侧边栏 → 改 location → Page.navigate"""
+        cid = str(conversation_id).strip()
+        if not re.fullmatch(r"[0-9A-Za-z_-]{4,64}", cid):
+            raise CDPError(f"非法的会话 ID: {cid!r}")
+        if not self.ws:
+            self.connect()
+
+        if conv_id_from_url(self.ev("location.href", timeout=8000) or "") == cid:
+            return self.current_conversation()
+
+        # 1) 点侧边栏
+        try:
+            self.ev(self._CLICK_CONV_JS.replace("__CID__", cid), timeout=8000)
+        except CDPError:
+            pass
+        if self._wait_conv(cid, wait):
+            return self.current_conversation()
+
+        # 2) 会话不在侧边栏时，先试 CDP 层导航
+        try:
+            self._call("Page.navigate",
+                       {"url": f"doubao://doubao-chat/chat/{cid}"}, timeout=15000)
+        except CDPError:
+            pass
+        if self._wait_conv(cid, wait):
+            return self.current_conversation()
+
+        # 3) 兜底：页内路由跳转
+        try:
+            self.ev(f"location.href = '/chat/{cid}', 'nav'", timeout=8000)
+        except CDPError:
+            pass
+        if self._wait_conv(cid, wait):
+            return self.current_conversation()
+
+        raise CDPError(
+            f"打开会话超时：{cid}。可能该会话已删除、不属于当前账号，"
+            f"或客户端未登录。可用 doubao_conversations 确认可用 ID。")
+
     # ---------- 核心：发消息 ----------
 
     def ask(self, question: str, timeout: int = 300,
-            wait_settle: int = 6) -> str:
+            wait_settle: int = 6, conversation_id: str = None) -> str:
         """
         发一条消息并等待回复
 
         question: 要问的内容
         timeout:  最长等待秒数（豆包处理长任务可能要好几分钟）
         wait_settle: 捕获到响应后再等几秒，让流式输出结束
+        conversation_id: 指定会话 ID；给了就先切过去再发，
+                         不传则在当前会话里发（新会话由豆包自己创建）
         """
         if not self.ws:
             self.connect()
+
+        # 指定会话：先切过去，再走原来的发送流程
+        if conversation_id:
+            self.open_conversation(conversation_id)
 
         # 1. 不做基线快照了：整段历史在路由切换/重渲染时会被重建，
         #    data-* 标记和文本快照都会失效（实测切会话时正是这样把旧回答当成了新回答）。

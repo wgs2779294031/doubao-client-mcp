@@ -47,12 +47,28 @@ Chromium 只校验带 `Origin` 的连接。加上这个参数反而会让浏览�
 ### doubao_ask
 
 ```json
-{"question": "要问的问题", "timeout": 300}
+{"question": "要问的问题", "timeout": 300, "conversation_id": "可选，形如 384xxxxxxxxxxxxxx"}
 ```
 
 普通提问。适合需要豆包联网检索、多步执行、调用它自己的技能时。
 
 耗时：简单问题 10–30 秒，复杂任务 2–10 分钟。`timeout` 按任务复杂度给。
+
+传 `conversation_id` 就先切到那个会话再问，原会话上下文保留；不传就发在当前会话。
+返回值里带 `conversation_id` 和 `conversation_title`，下一轮原样传回来即可连续对话。
+
+### doubao_conversations
+
+```json
+{"limit": 20, "keyword": "可选，按标题过滤"}
+```
+
+列出侧边栏里的会话，返回 `conversation_id` + 标题。用来找要接续的那个会话。
+只读，不会切换界面；只覆盖侧边栏已加载的部分，不保证含全部历史。
+
+### doubao_conversation
+
+查当前打开的是哪个会话，返回 `conversation_id` 和标题。只读。
 
 ### doubao_ask_file
 
@@ -104,8 +120,8 @@ doubao_status()  →  usable: true
 |---|---|
 | 依赖客户端运行 | 客户端关了就用不了 |
 | 需要 CDP 端口 | 客户端必须带 `--remote-debugging-port` 启动 |
-| 不能指定会话 | 消息只发到客户端当前打开的会话；不能按标题/ID 选历史对话，换会话要手动点 |
-| 不能读历史 | 无法枚举会话列表或导出历史消息 |
+| 指定会话 | 传 `conversation_id` 可切过去再发；侧边栏没有的会话走 `Page.navigate` 兜底，失败会报超时 |
+| 不能读历史正文 | `doubao_conversations` 只给标题和 ID，导不出历史消息内容 |
 | 不新建会话 | 多次调用累积在同一串上下文里 |
 | 不能上传附件 | `ask_file` 是让豆包读本机路径，不是把文件发进对话 |
 | 不能切模型/开关 | 模型、深度思考、联网开关跟随客户端当前设置 |

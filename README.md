@@ -9,8 +9,11 @@
 
 ## Features
 
-- `doubao_ask(question)` — 把问题发给真实的桌面客户端，返回回复正文
+- `doubao_ask(question, conversation_id?)` — 把问题发给真实的桌面客户端，返回回复正文；
+  传 `conversation_id` 就在指定会话里继续提问
 - `doubao_ask_file(question, path)` — 传本地路径，豆包自己去读文件或目录（实测 3–5 分钟）
+- `doubao_conversations(limit, keyword?)` — 列出侧边栏会话（标题 + ID），拿 ID 去接续对话
+- `doubao_conversation()` — 当前打开的是哪个会话
 - `doubao_status()` / `doubao_launch()` — 健康检查与冷启动
 - **零 SDK**：手写 JSON-RPC over stdio，任何支持 MCP 的客户端都能接
 - **不逆向接口**：只走客户端自己的本地调试端口，在真实界面里输入和发送，不伪造请求、不碰账号体系
@@ -19,11 +22,13 @@
 
 ## 能力边界
 
-截至 v1.0.1，这个项目只覆盖一条链路：**往客户端当前打开的会话发一句话，把这一轮的回复正文取回来**。下面是实测结论，写在这里是为了避免误用。
+截至 v1.1.0，这个项目覆盖两条链路：**往会话里发一句话把回复取回来**，以及**按 ID 切到某个既有会话再发**。下面是实测结论，写在这里是为了避免误用。
 
 **已经做到**
 
 - 向**当前打开的会话**发送一条纯文本消息，等待并返回这一轮的回复正文
+- **指定会话继续聊**：传 `conversation_id`，先切过去再发，原会话上下文保留；返回值带回 `conversation_id`
+- **枚举侧边栏会话**：标题 + ID，可按关键词过滤（只读，不动界面）
 - `doubao_ask_file` 把本地路径写进问题，由豆包自己去读（文件或目录；能否解析取决于豆包自身能力）
 - 查询状态：CDP 端口、登录态、输入框是否就绪
 - 带调试端口启动客户端
@@ -32,8 +37,8 @@
 
 | 能力 | 现状 |
 |---|---|
-| 指定某一条对话 | ❌ 不能按标题或 ID 选中历史会话，消息只会进当前打开的那个；要换会话得手动点 |
-| 列出 / 读取历史 | ❌ 不能枚举会话列表，也不能导出历史消息 |
+| 指定某一条对话 | ✅ 按 ID 切换（侧边栏可见的会话实测 1.3 秒；不在侧边栏的走 `Page.navigate` 兜底，未逐一验证） |
+| 列出 / 读取历史 | 🟡 能列标题和 ID，**不能导出历史消息正文**；列表只覆盖侧边栏已加载的部分 |
 | 新建会话 | ❌ 不主动新建，多次调用会累积在同一串对话上下文里 |
 | 上传附件 | ❌ 不能往输入框塞图片或文件；`ask_file` 是让豆包读本机路径，不是发附件 |
 | 切模型 / 深度思考 / 联网开关 | ❌ 完全跟随客户端当前设置 |
@@ -50,10 +55,13 @@
 本项目通过 CDP（Chrome DevTools Protocol）控制客户端，把它封装成 MCP 工具：
 
 ```python
-doubao_ask(question)                  # 普通提问
-doubao_ask_file(question, path)       # 传本地路径，豆包自己去读
-doubao_status()                       # 检查可用性
-doubao_launch()                       # 启动客户端
+doubao_ask(question)                              # 当前会话里提问
+doubao_ask(question, conversation_id="384...")    # 指定会话继续聊
+doubao_conversations(limit=20)                    # 列侧边栏会话，拿 ID
+doubao_conversation()                             # 现在在哪个会话
+doubao_ask_file(question, path)                   # 传本地路径，豆包自己去读
+doubao_status()                                   # 检查可用性
+doubao_launch()                                   # 启动客户端
 ```
 
 外部智能体只要支持 MCP，就能调豆包干活。
@@ -145,6 +153,13 @@ python server.py --call doubao_status --args "{}"
 # 提问
 python server.py --call doubao_ask --args "{\"question\":\"你好\"}"
 
+# 在指定会话里提问（ID 从 doubao_conversations 拿）
+python server.py --call doubao_ask \
+  --args "{\"question\":\"接着上面说\",\"conversation_id\":\"384xxxxxxxxxxxxxx\"}"
+
+# 列出侧边栏会话
+python server.py --call doubao_conversations --args "{\"limit\":10}"
+
 # 读本地目录
 python server.py --call doubao_ask_file \
   --args "{\"question\":\"这目录里有什么\",\"path\":\"C:\\\\某个路径\"}"
@@ -176,7 +191,7 @@ python server.py --call doubao_ask_file \
 | 不可并发 | 单窗口单会话，并发会串消息 |
 | 同步阻塞 | `tools/call` 执行期间不处理其他请求，接入方需放宽超时 |
 | 响应慢 | 每请求至少 10 秒，读目录/分析图片实测 3–5 分钟 |
-| 界面会动 | 调用时能看到真实的 UI 操作 |
+| 界面会动 | 调用时能看到真实的 UI 操作；指定会话会把你正在看的窗口切走 |
 | 版本敏感 | 元素选择器基于豆包 2.37.18 中文界面，大改版可能失效 |
 
 ## 技术要点
@@ -246,7 +261,28 @@ Input.dispatchKeyEvent(key='Enter')
 - MCP 握手、工具列表、`doubao_ask`、`doubao_ask_file` 均实测通过
 - 新建会话里发一条消息并取回真实回执（"收到"）
 
+2026-12-03，同一环境：
+
+- 会话 URL 确认是 `doubao://doubao-chat/chat/<id>`，侧边栏 36 个 `/chat/<id>` 锚点
+- `doubao_conversation` / `doubao_conversations` 实测返回当前会话与 8 条历史（标题正确）
+- `open_conversation` 实测：切走 1.4 秒、切回 1.3 秒，均通过侧边栏点击路径完成
+- `doubao_ask(conversation_id=...)` 端到端实测：在指定会话里问"只回复两个字：收到"，
+  正确返回"收到"，且 `conversation_id` 与请求一致（未串到其他会话）
+
 ## 变更记录
+
+**2026-12-03 · v1.1.0 指定会话**
+
+- 新增 `doubao_ask(conversation_id=...)`：先切到目标会话再发问，原会话上下文保留；
+  返回值带回 `conversation_id` / `conversation_title`，下一轮传回去即可连续对话。
+- 新增 `doubao_conversations`（列侧边栏会话，标题 + ID，可按关键词过滤）与
+  `doubao_conversation`（查当前会话），均为只读，不切界面。
+- 跳转实现三级降级：点侧边栏锚点（走 SPA 路由，实测 1.3 秒）→ `Page.navigate`
+  到 `doubao://doubao-chat/chat/<id>` → 页内 `location.href`。每次都以
+  `location.href` 校验 + 输入框就绪为成功判据，不靠"点了就当成功"。
+- 会话 ID 从 URL 解析（`/chat/<id>`），并排除 `workbench` / `skills` / `cron-jobs`
+  等非会话路由，避免把功能页当成会话。
+- 已知取舍：切会话会把你正在看的窗口切走；调用期间若客户端正在生成回复，会被打断。
 
 **2026-11-29 · 发布前修复**
 

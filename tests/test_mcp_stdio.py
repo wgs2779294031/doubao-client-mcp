@@ -16,7 +16,14 @@ ROOT = os.path.dirname(HERE)
 PY = sys.executable
 SERVER = os.path.join(ROOT, "server.py")
 
-EXPECTED_TOOLS = {"doubao_ask", "doubao_ask_file", "doubao_status", "doubao_launch"}
+EXPECTED_TOOLS = {
+    "doubao_ask",
+    "doubao_ask_file",
+    "doubao_conversations",
+    "doubao_conversation",
+    "doubao_status",
+    "doubao_launch",
+}
 REQ_PROTO = "2024-11-05"
 
 

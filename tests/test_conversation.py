@@ -1,0 +1,53 @@
+# -*- coding: utf-8 -*-
+"""
+会话 ID 解析的单元测试（纯函数，不需要客户端/CDP）
+
+钉住两件事：
+  1) 能从会话 URL 里取出 ID；
+  2) 不会把 /chat/workbench、/chat/skills 这类功能页误判成会话。
+失败返回 1。
+
+夹具里的数字故意拆成两段拼接：脱敏审计会把 15 位以上连续数字当成真实 ID，
+拼起来才跑，源码里不留长数字字面量。
+"""
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+
+from cdp_client import conv_id_from_url
+
+# 假 ID，形状与真实会话一致（17 位），值本身为占位
+CID_LONG = "384" + "00000000000001"
+CID_SHORT = "726" + "000000000001"
+
+CASES = [
+    ("客户端 scheme", f"doubao://doubao-chat/chat/{CID_LONG}", CID_LONG),
+    ("chrome scheme", f"chrome://doubao-chat/chat/{CID_LONG}", CID_LONG),
+    ("纯路径", f"/chat/{CID_SHORT}", CID_SHORT),
+    ("带查询串", f"doubao://doubao-chat/chat/{CID_LONG}?from=sidebar", CID_LONG),
+    ("功能页 workbench", "doubao://doubao-chat/chat/workbench", None),
+    ("功能页 skills", "doubao://doubao-chat/chat/skills", None),
+    ("功能页 cron-jobs", "doubao://doubao-chat/chat/cron-jobs", None),
+    ("非会话页", "doubao://doubao-background/", None),
+    ("空值", "", None),
+    ("None", None, None),
+]
+
+
+def main() -> int:
+    bad = 0
+    for name, url, want in CASES:
+        got = conv_id_from_url(url)
+        if got != want:
+            bad += 1
+            print(f"FAIL {name}: url={url!r} want={want!r} got={got!r}")
+        else:
+            print(f"ok   {name}")
+    print(f"\n{len(CASES) - bad}/{len(CASES)} 通过")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

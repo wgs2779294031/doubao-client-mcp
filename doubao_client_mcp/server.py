@@ -10,8 +10,10 @@
   - 无第三方 MCP 依赖，手写 JSON-RPC over stdio，零安装成本
 
 工具清单：
-  doubao_ask(question, timeout)          提问
+  doubao_ask(question, timeout, conversation_id)  提问（可指定会话继续聊）
   doubao_ask_file(question, path)        带本地路径提问（豆包自己去读文件）
+  doubao_conversations(limit, keyword)   列出侧边栏会话（拿 conversation_id）
+  doubao_conversation()                  当前正在哪个会话
   doubao_status()                        检查可用性
   doubao_launch()                        启动客户端（带 CDP 端口）
 
@@ -46,6 +48,9 @@ TOOLS = [
             "向豆包客户端提问并获取回答。豆包拥有联网检索、文件处理、"
             "图片视频生成、操作浏览器与桌面软件等能力，"
             "适合处理需要多步执行或需要访问本机的复杂任务。"
+            "传 conversation_id 可在指定会话里继续提问（保留该会话上下文），"
+            "不传则在当前会话里发；返回值会带上本次所在的 conversation_id，"
+            "下一轮把它传回来即可连续对话。"
             "注意：本工具是同步阻塞实现，调用期间服务端不处理其他请求；"
             "单次可能耗时几十秒到几分钟，接入方必须放宽请求超时。"
         ),
@@ -55,6 +60,14 @@ TOOLS = [
                 "question": {
                     "type": "string",
                     "description": "要问豆包的问题或任务描述"
+                },
+                "conversation_id": {
+                    "type": "string",
+                    "description": (
+                        "可选。目标会话 ID（形如 384xxxxxxxxxxxxxx）。"
+                        "给了会先切换到该会话再提问；不传就发在当前会话。"
+                        "ID 可从 doubao_conversations 或上一次 doubao_ask 的返回值里拿。"
+                    )
                 },
                 "timeout": {
                     "type": "integer",
@@ -95,6 +108,40 @@ TOOLS = [
         }
     },
     {
+        "name": "doubao_conversations",
+        "description": (
+            "列出豆包客户端侧边栏里的历史会话（标题 + conversation_id）。"
+            "用于找到要接续的那个会话，把返回的 conversation_id 传给 doubao_ask 即可"
+            "在原会话里继续提问。只读操作，不会切换界面。"
+            "注意：只覆盖侧边栏已加载的会话，不保证包含账号下的全部历史。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "description": "最多返回多少条，默认 20",
+                    "default": 20
+                },
+                "keyword": {
+                    "type": "string",
+                    "description": "可选，按标题关键词过滤"
+                }
+            }
+        }
+    },
+    {
+        "name": "doubao_conversation",
+        "description": (
+            "查询豆包客户端当前打开的是哪个会话，返回 conversation_id 与标题。"
+            "只读，用于确认当前上下文，或拿到正在看的会话 ID 以便后续复用。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {}
+        }
+    },
+    {
         "name": "doubao_status",
         "description": "检查豆包客户端是否可调用（CDP 端口、登录态、输入框是否就绪）",
         "inputSchema": {
@@ -125,24 +172,62 @@ TOOLS = [
 
 # ─────────────────────────── 工具实现 ───────────────────────────
 
-def tool_doubao_ask(question: str, timeout: int = 300) -> dict:
+def tool_doubao_ask(question: str, timeout: int = 300,
+                    conversation_id: str = "") -> dict:
     try:
         with DoubaoCDP() as db:
-            ans = db.ask(question, timeout=timeout)
-        return {"ok": True, "answer": ans}
+            ans = db.ask(question, timeout=timeout,
+                         conversation_id=(conversation_id or None))
+            conv = db.current_conversation()
+        return {
+            "ok": True,
+            "answer": ans,
+            "conversation_id": conv.get("conversation_id"),
+            "conversation_title": conv.get("title"),
+        }
     except CDPError as e:
         return {"ok": False, "error": str(e), "hint": _hint()}
     except Exception as e:
         return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint()}
 
 
-def tool_doubao_ask_file(question: str, path: str, timeout: int = 600) -> dict:
+def tool_doubao_conversations(limit: int = 20, keyword: str = "") -> dict:
+    try:
+        with DoubaoCDP() as db:
+            items = db.list_conversations(limit=limit, keyword=keyword)
+            cur = db.current_conversation()
+        return {
+            "ok": True,
+            "current_conversation_id": cur.get("conversation_id"),
+            "count": len(items),
+            "conversations": items,
+        }
+    except CDPError as e:
+        return {"ok": False, "error": str(e), "hint": _hint()}
+    except Exception as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint()}
+
+
+def tool_doubao_conversation() -> dict:
+    try:
+        with DoubaoCDP() as db:
+            conv = db.current_conversation()
+        return {"ok": bool(conv.get("conversation_id")), **conv}
+    except CDPError as e:
+        return {"ok": False, "error": str(e), "hint": _hint()}
+    except Exception as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint()}
+
+
+def tool_doubao_ask_file(question: str, path: str, timeout: int = 600,
+                         conversation_id: str = "") -> dict:
     if not os.path.exists(path):
         return {"ok": False, "error": f"路径不存在: {path}"}
     prompt = f"请读取这个本地路径：{path}\n\n{question}"
     try:
         with DoubaoCDP() as db:
-            ans = db.ask(prompt, timeout=timeout)
+            ans = db.ask(prompt, timeout=timeout,
+                         conversation_id=(conversation_id or None))
         return {"ok": True, "answer": ans, "path": path}
     except CDPError as e:
         return {"ok": False, "error": str(e), "hint": _hint()}
@@ -186,9 +271,14 @@ def _hint() -> str:
 
 DISPATCH = {
     "doubao_ask": lambda a: tool_doubao_ask(
-        a.get("question", ""), int(a.get("timeout", 300))),
+        a.get("question", ""), int(a.get("timeout", 300)),
+        a.get("conversation_id", "")),
     "doubao_ask_file": lambda a: tool_doubao_ask_file(
-        a.get("question", ""), a.get("path", ""), int(a.get("timeout", 600))),
+        a.get("question", ""), a.get("path", ""), int(a.get("timeout", 600)),
+        a.get("conversation_id", "")),
+    "doubao_conversations": lambda a: tool_doubao_conversations(
+        int(a.get("limit", 20)), a.get("keyword", "")),
+    "doubao_conversation": lambda a: tool_doubao_conversation(),
     "doubao_status": lambda a: tool_doubao_status(),
     "doubao_launch": lambda a: tool_doubao_launch(int(a.get("port", DEFAULT_CDP_PORT))),
 }
@@ -244,7 +334,7 @@ def serve():
             _reply(mid, {
                 "protocolVersion": proto,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "doubao-client", "version": "1.0.1"},
+                "serverInfo": {"name": "doubao-client", "version": "1.1.0"},
             })
         elif method == "tools/list":
             _reply(mid, {"tools": TOOLS})

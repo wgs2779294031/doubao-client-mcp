@@ -19,7 +19,8 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # 会被提交的文件（排除 .gitignore 里的）
-EXCLUDE_DIRS = {"__pycache__", "_backup", ".git", ".venv", "venv", ".idea"}
+EXCLUDE_DIRS = {"__pycache__", "_backup", ".git", ".venv", "venv", ".idea",
+                "build", "dist", ".pytest_cache", ".mypy_cache"}
 EXCLUDE_FILES = {
     "mcp.local.json",         # install.py 生成，含本机路径
     "audit.py",               # 本文件含正则字面量，扫描自己必然误命中
