@@ -14,6 +14,7 @@
   doubao_ask_file(question, path)        带本地路径提问（豆包自己去读文件）
   doubao_conversations(limit, keyword)   列出侧边栏会话（拿 conversation_id）
   doubao_conversation()                  当前正在哪个会话
+  doubao_models()                        列出可选模型
   doubao_status()                        检查可用性
   doubao_launch()                        启动客户端（带 CDP 端口）
 
@@ -40,7 +41,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 from .cdp_client import DoubaoCDP, CDPError, CancelledError, DEFAULT_CDP_PORT, CLIENT_EXE
 
-SERVER_VERSION = "1.3.0"
+SERVER_VERSION = "1.4.0"
 
 # 本服务真实支持的协议版本，从新到旧。握手时：客户端报的版本在表里就回它，
 # 不在表里就回我们的最高版本，由客户端决定要不要继续——不能把客户端的版本原样抄回去。
@@ -102,6 +103,15 @@ TOOLS = [
                         "chat 是普通对话。传了 conversation_id 时忽略。"
                     ),
                     "default": "work"
+                },
+                "model": {
+                    "type": "string",
+                    "description": (
+                        "可选，模型名，支持前缀匹配，例如「豆包 2.1 Pro」"
+                        "「DeepSeek V4.1 Flash」「Kimi K3.1 Pro」「自动」。"
+                        "先调 doubao_models 拿可选列表；选不中会明确报错，不会静默用别的模型。"
+                        "不传就跟随客户端当前设置。"
+                    )
                 },
                 "timeout": {
                     "type": "integer",
@@ -177,6 +187,17 @@ TOOLS = [
         }
     },
     {
+        "name": "doubao_models",
+        "description": (
+            "列出豆包客户端模型菜单里的可选模型（含价格倍率标签）。"
+            "用于确认要传给 doubao_ask 的 model 名字。会短暂打开再关闭菜单，不发消息。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {}
+        }
+    },
+    {
         "name": "doubao_status",
         "description": "检查豆包客户端是否可调用（CDP 端口、登录态、输入框是否就绪）",
         "inputSchema": {
@@ -209,18 +230,20 @@ TOOLS = [
 
 def tool_doubao_ask(question: str, timeout: int = 300,
                     conversation_id: str = "", cancel=None,
-                    mode: str = "work") -> dict:
+                    mode: str = "work", model: str = "") -> dict:
     try:
         with DoubaoCDP() as db:
             ans = db.ask(question, timeout=timeout,
                          conversation_id=(conversation_id or None),
                          cancel_check=cancel,
-                         mode=(None if conversation_id else mode))
+                         mode=(None if conversation_id else mode),
+                         model=(model or None))
             conv = db.current_conversation()
         return {
             "ok": True,
             "answer": ans,
             "mode": mode if not conversation_id else None,
+            "model": model or None,
             "conversation_id": conv.get("conversation_id"),
             "conversation_title": conv.get("title"),
         }
@@ -279,6 +302,18 @@ def tool_doubao_ask_file(question: str, path: str, timeout: int = 600,
         return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint()}
 
 
+def tool_doubao_models() -> dict:
+    try:
+        with DoubaoCDP() as db:
+            items = db.list_models()
+            cur = db.current_model()
+        return {"ok": bool(items), "current": cur, "count": len(items), "models": items}
+    except CDPError as e:
+        return {"ok": False, "error": str(e), "hint": _hint()}
+    except Exception as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint()}
+
+
 def tool_doubao_status() -> dict:
     st = DoubaoCDP().status()
     st["client_exe_exists"] = os.path.exists(CLIENT_EXE)
@@ -317,20 +352,22 @@ def _hint() -> str:
 # 串行靠锁，不靠单线程读循环——否则一个三分钟的 ask 会把整个服务堵死。
 CDP_TOOLS = {
     "doubao_ask", "doubao_ask_file",
-    "doubao_conversations", "doubao_conversation",
+    "doubao_conversations", "doubao_conversation", "doubao_models",
     "doubao_status", "doubao_launch",
 }
 
 DISPATCH = {
     "doubao_ask": lambda a, c=None: tool_doubao_ask(
         a.get("question", ""), int(a.get("timeout", 300)),
-        a.get("conversation_id", ""), c, a.get("mode", "work")),
+        a.get("conversation_id", ""), c, a.get("mode", "work"),
+        a.get("model", "")),
     "doubao_ask_file": lambda a, c=None: tool_doubao_ask_file(
         a.get("question", ""), a.get("path", ""), int(a.get("timeout", 600)),
         a.get("conversation_id", ""), c),
     "doubao_conversations": lambda a, c=None: tool_doubao_conversations(
         int(a.get("limit", 20)), a.get("keyword", "")),
     "doubao_conversation": lambda a, c=None: tool_doubao_conversation(),
+    "doubao_models": lambda a, c=None: tool_doubao_models(),
     "doubao_status": lambda a, c=None: tool_doubao_status(),
     "doubao_launch": lambda a, c=None: tool_doubao_launch(int(a.get("port", DEFAULT_CDP_PORT))),
 }

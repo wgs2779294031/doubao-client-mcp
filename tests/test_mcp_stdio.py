@@ -21,6 +21,7 @@ EXPECTED_TOOLS = {
     "doubao_ask_file",
     "doubao_conversations",
     "doubao_conversation",
+    "doubao_models",
     "doubao_status",
     "doubao_launch",
 }

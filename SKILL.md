@@ -47,7 +47,7 @@ Chromium 只校验带 `Origin` 的连接。加上这个参数反而会让浏览�
 ### doubao_ask
 
 ```json
-{"question": "要问的问题", "mode": "work", "timeout": 300, "conversation_id": "可选，形如 384xxxxxxxxxxxxxx"}
+{"question": "要问的问题", "mode": "work", "model": "可选，如 豆包 2.1 Pro", "timeout": 300, "conversation_id": "可选，形如 384xxxxxxxxxxxxxx"}
 ```
 
 普通提问。适合需要豆包联网检索、多步执行、调用它自己的技能时。
@@ -57,6 +57,9 @@ Chromium 只校验带 `Origin` 的连接。加上这个参数反而会让浏览�
 `mode` 决定新建哪种会话：默认 `work`（工作模式/办公任务，带文档编辑器、右侧产物面板、
 本机文件权限），`chat` 是普通对话。传了 `conversation_id` 时 `mode` 被忽略——
 既有会话的类型是自带的。
+
+`model` 可选，按前缀匹配模型菜单项；选不中会明确报错，不会静默换模型。
+模型是**按会话**生效的，改这一条不影响其他会话。可选值先调 `doubao_models` 拿。
 
 传 `conversation_id` 就先切到那个会话再问，原会话上下文保留；不传就按 `mode` 新建。
 返回值里带 `conversation_id` 和 `conversation_title`，下一轮原样传回来即可连续对话。
@@ -73,6 +76,15 @@ Chromium 只校验带 `Origin` 的连接。加上这个参数反而会让浏览�
 ### doubao_conversation
 
 查当前打开的是哪个会话，返回 `conversation_id` 和标题。只读。
+
+### doubao_models
+
+```json
+{}
+```
+
+列出模型菜单里的可选模型（实测 17 个，带价格倍率标签）。会短暂打开再关闭菜单，不发消息。
+拿到的名字可以直接传给 `doubao_ask` 的 `model`，按前缀匹配即可（写「豆包 2.1 Pro」就够）。
 
 ### doubao_ask_file
 

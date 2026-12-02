@@ -393,7 +393,7 @@ class DoubaoCDP:
         侧边栏那几个入口是 div + React 事件，element.click() 实测没反应，
         必须走 Input.dispatchMouseEvent 才会触发。
         """
-        rect = self.ev(
+        return self._click_rect(
             "(() => {"
             f"const e = document.querySelector({json.dumps(selector)});"
             "if (!e) return '';"
@@ -401,6 +401,10 @@ class DoubaoCDP:
             "return JSON.stringify({x: Math.round(r.x + r.width / 2),"
             " y: Math.round(r.y + r.height / 2)});"
             "})()", timeout=timeout)
+
+    def _click_rect(self, js: str, timeout: int = 8000) -> bool:
+        """js 返回 {x,y} 的 JSON 就点那儿；返回空串表示没找到"""
+        rect = self.ev(js, timeout=timeout)
         if not rect:
             return False
         try:
@@ -414,6 +418,99 @@ class DoubaoCDP:
             }, timeout=timeout)
             time.sleep(0.15)
         return True
+
+    # ---------- 模型选择 ----------
+
+    _MODEL_CHIP = '[data-testid="chat_input_action_model"]'
+
+    def current_model(self) -> str:
+        if not self.ws:
+            self.connect()
+        return (self.ev(f"(() => {{const e = document.querySelector('{self._MODEL_CHIP}');"
+                        "return e ? (e.innerText || '').replace(/\\s+/g, ' ').trim() : '';})()",
+                        timeout=6000) or "")
+
+    def list_models(self) -> list:
+        """列出模型菜单里的选项（打开菜单读一遍，然后 Esc 关掉）"""
+        if not self.ws:
+            self.connect()
+        self._trusted_click(self._MODEL_CHIP)
+        deadline = time.time() + 6
+        items = []
+        while time.time() < deadline:
+            time.sleep(0.4)
+            raw = self.ev(
+                "JSON.stringify([...document.querySelectorAll('[role=\"menuitem\"]')]"
+                ".filter(e => e.offsetParent !== null)"
+                ".map(e => (e.innerText || '').replace(/\\s+/g, ' ').trim()))",
+                timeout=5000)
+            try:
+                items = json.loads(raw) if raw else []
+            except Exception:
+                items = []
+            if items:
+                break
+        for t in ("keyDown", "keyUp"):
+            self._call("Input.dispatchKeyEvent", {
+                "type": t, "windowsVirtualKeyCode": 27,
+                "key": "Escape", "code": "Escape"}, timeout=6000)
+        # 「推理强度 最高」这类是同一菜单里的设置项，不是模型，别混进模型列表
+        return [x for x in items if not x.startswith("推理强度")]
+
+    def select_model(self, name: str, timeout: int = 10) -> dict:
+        """按名字选模型，返回选完后的 chip 文本。
+
+        菜单项是 [role="menuitem"]，innerText 形如
+        「豆包 2.1 Pro 0.65x」「DeepSeek V4.1 Flash 限时优惠 0.01x」，
+        所以用「以模型名开头」来匹配，不要求整串相等。
+        """
+        name = (name or "").strip()
+        if not name:
+            raise CDPError("模型名不能为空")
+        if not self.ws:
+            self.connect()
+
+        before = self.current_model()
+        if before.startswith(name):
+            return {"model": before, "changed": False}
+
+        # 打开菜单
+        self._trusted_click(self._MODEL_CHIP)
+        deadline = time.time() + max(3, timeout // 2)
+        opened = False
+        while time.time() < deadline:
+            time.sleep(0.4)
+            n = self.ev("document.querySelectorAll('[role=\"menuitem\"]').length", timeout=5000)
+            if n:
+                opened = True
+                break
+        if not opened:
+            raise CDPError("模型菜单没有展开，客户端界面可能改版了")
+
+        # 按名字点中对应项
+        ok = self._click_rect(
+            "(() => {"
+            f"const want = {json.dumps(name)};"
+            "const rows = [...document.querySelectorAll('[role=\"menuitem\"]')]"
+            "  .filter(e => e.offsetParent !== null);"
+            "const hit = rows.find(e => (e.innerText || '').replace(/\\s+/g, ' ').trim().startsWith(want));"
+            "if (!hit) return '';"
+            "const r = hit.getBoundingClientRect();"
+            "return JSON.stringify({x: Math.round(r.x + r.width / 2),"
+            " y: Math.round(r.y + r.height / 2)});"
+            "})()")
+        if not ok:
+            self._call("Input.dispatchKeyEvent", {
+                "type": "keyDown", "windowsVirtualKeyCode": 27,
+                "key": "Escape", "code": "Escape"}, timeout=6000)
+            raise CDPError(f"模型列表里没有「{name}」。可先用 doubao_status 看当前模型，"
+                           f"或手动点一次模型按钮确认可选列表")
+
+        time.sleep(0.8)
+        after = self.current_model()
+        if not after.startswith(name):
+            raise CDPError(f"选模型没生效：期望「{name}」，chip 仍显示「{after}」")
+        return {"model": after, "changed": True, "before": before}
 
     def ensure_new_page(self, mode: str = "work", wait: int = 25) -> dict:
         """确保停在一个指定模式的「新建」页上。
@@ -465,7 +562,8 @@ class DoubaoCDP:
 
     def ask(self, question: str, timeout: int = 300,
             wait_settle: int = 6, conversation_id: str = None,
-            cancel_check=None, mode: str = None) -> str:
+            cancel_check=None, mode: str = None,
+            model: str = None) -> str:
         """
         发一条消息并等待回复
 
@@ -479,6 +577,8 @@ class DoubaoCDP:
                       不会中断已经开始的那次发送。
         mode: 新建时用哪种模式，"work"（办公任务，默认）或 "chat"（对话）。
               给了 conversation_id 就忽略它——既有会话的类型是自带的。
+        model: 可选，模型名（如「豆包 2.1 Pro」「DeepSeek V4.1 Flash」「自动」）。
+               给了就在发送前点开模型菜单选一次，选不中直接报错，不猜。
         """
         if not self.ws:
             self.connect()
@@ -488,6 +588,9 @@ class DoubaoCDP:
             self.open_conversation(conversation_id)
         elif mode:
             self.ensure_new_page(mode)
+
+        if model:
+            self.select_model(model)
 
         if cancel_check and cancel_check():
             raise CancelledError("请求在发送前被取消")
