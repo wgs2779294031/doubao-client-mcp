@@ -47,14 +47,18 @@ Chromium 只校验带 `Origin` 的连接。加上这个参数反而会让浏览�
 ### doubao_ask
 
 ```json
-{"question": "要问的问题", "timeout": 300, "conversation_id": "可选，形如 384xxxxxxxxxxxxxx"}
+{"question": "要问的问题", "mode": "work", "timeout": 300, "conversation_id": "可选，形如 384xxxxxxxxxxxxxx"}
 ```
 
 普通提问。适合需要豆包联网检索、多步执行、调用它自己的技能时。
 
 耗时：简单问题 10–30 秒，复杂任务 2–10 分钟。`timeout` 按任务复杂度给。
 
-传 `conversation_id` 就先切到那个会话再问，原会话上下文保留；不传就发在当前会话。
+`mode` 决定新建哪种会话：默认 `work`（工作模式/办公任务，带文档编辑器、右侧产物面板、
+本机文件权限），`chat` 是普通对话。传了 `conversation_id` 时 `mode` 被忽略——
+既有会话的类型是自带的。
+
+传 `conversation_id` 就先切到那个会话再问，原会话上下文保留；不传就按 `mode` 新建。
 返回值里带 `conversation_id` 和 `conversation_title`，下一轮原样传回来即可连续对话。
 
 ### doubao_conversations

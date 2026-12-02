@@ -360,11 +360,112 @@ class DoubaoCDP:
             f"打开会话超时：{cid}。可能该会话已删除、不属于当前账号，"
             f"或客户端未登录。可用 doubao_conversations 确认可用 ID。")
 
+    # ---------- 模式（对话 / 工作） ----------
+
+    # 模式切换是输入框上方的胶囊，滑块用 translateX 表示选中项：0=对话，一个按钮宽=工作。
+    # 注意：这个胶囊只出现在「新建」页（/chat），已存在的会话页没有，会话类型是自带的。
+    _MODE_JS = r"""
+    (() => {
+      const sw = document.querySelector('[data-testid="conversation-mode-switch"]');
+      if (!sw) return JSON.stringify({mode: null});
+      const ind = sw.querySelector('div[aria-hidden="true"]');
+      const btn = sw.querySelector('button');
+      const tr = ind ? getComputedStyle(ind).transform : '';
+      const m = /matrix\(([^)]+)\)/.exec(tr);
+      const tx = m ? Number(m[1].split(',')[4]) : 0;
+      const w = btn ? btn.getBoundingClientRect().width : 0;
+      return JSON.stringify({mode: tx > (w / 2) ? 'work' : 'chat', tx, w});
+    })()
+    """
+
+    def current_mode(self):
+        """当前新建页选的是哪种模式；不在新建页返回 None"""
+        if not self.ws:
+            self.connect()
+        try:
+            return json.loads(self.ev(self._MODE_JS, timeout=6000)).get("mode")
+        except Exception:
+            return None
+
+    def _trusted_click(self, selector: str, timeout: int = 8000) -> bool:
+        """用 CDP 派发真实鼠标事件。
+
+        侧边栏那几个入口是 div + React 事件，element.click() 实测没反应，
+        必须走 Input.dispatchMouseEvent 才会触发。
+        """
+        rect = self.ev(
+            "(() => {"
+            f"const e = document.querySelector({json.dumps(selector)});"
+            "if (!e) return '';"
+            "const r = e.getBoundingClientRect();"
+            "return JSON.stringify({x: Math.round(r.x + r.width / 2),"
+            " y: Math.round(r.y + r.height / 2)});"
+            "})()", timeout=timeout)
+        if not rect:
+            return False
+        try:
+            pos = json.loads(rect)
+        except Exception:
+            return False
+        for t in ("mouseMoved", "mousePressed", "mouseReleased"):
+            self._call("Input.dispatchMouseEvent", {
+                "type": t, "x": pos["x"], "y": pos["y"],
+                "button": "left", "clickCount": 1,
+            }, timeout=timeout)
+            time.sleep(0.15)
+        return True
+
+    def ensure_new_page(self, mode: str = "work", wait: int = 25) -> dict:
+        """确保停在一个指定模式的「新建」页上。
+
+        工作模式 = 新工作任务（独立的办公任务，带文档编辑器和工具链），
+        对话模式 = 新对话。已存在的会话不走这里——它的类型是自带的。
+        """
+        mode = (mode or "work").strip().lower()
+        if mode not in ("work", "chat"):
+            raise CDPError(f"未知模式: {mode!r}（只支持 work / chat）")
+        if not self.ws:
+            self.connect()
+
+        cur = self.ev("location.href", timeout=6000) or ""
+        on_new = cur.rstrip("/").endswith("/chat") and conv_id_from_url(cur) is None
+        if on_new and self.current_mode() == mode:
+            return {"mode": mode, "url": cur, "reused": True}
+
+        tid = "create_office_task_button" if mode == "work" else "create_conversation_button"
+        if not on_new:
+            self._trusted_click(f'[data-testid="{tid}"]')
+            deadline = time.time() + max(5, wait)
+            while time.time() < deadline:
+                time.sleep(0.6)
+                try:
+                    href = self.ev("location.href", timeout=5000) or ""
+                except CDPError:
+                    continue
+                if href.rstrip("/").endswith("/chat"):
+                    break
+
+        # 落到了新建页但模式不对，点胶囊切一下
+        if self.current_mode() != mode:
+            label = "工作" if mode == "work" else "对话"
+            self.ev(
+                "(() => {"
+                "const sw = document.querySelector('[data-testid=\"conversation-mode-switch\"]');"
+                "if (!sw) return 'no-switch';"
+                f"const b = [...sw.querySelectorAll('button')].find(x => (x.innerText || '').trim() === '{label}');"
+                "if (!b) return 'no-btn'; b.click(); return 'ok';"
+                "})()", timeout=8000)
+            time.sleep(0.8)
+
+        if self.current_mode() != mode:
+            raise CDPError(f"切到{mode}模式失败，客户端界面可能改版了")
+        return {"mode": mode, "url": self.ev("location.href", timeout=6000)}
+
     # ---------- 核心：发消息 ----------
 
     def ask(self, question: str, timeout: int = 300,
             wait_settle: int = 6, conversation_id: str = None,
-            cancel_check=None) -> str:
+            cancel_check=None, mode: str = None) -> str:
         """
         发一条消息并等待回复
 
@@ -376,6 +477,8 @@ class DoubaoCDP:
         cancel_check: 可选的无参回调，返回 True 表示调用方已取消。
                       只在等待回复的轮询里检查（每轮 2 秒一次），
                       不会中断已经开始的那次发送。
+        mode: 新建时用哪种模式，"work"（办公任务，默认）或 "chat"（对话）。
+              给了 conversation_id 就忽略它——既有会话的类型是自带的。
         """
         if not self.ws:
             self.connect()
@@ -383,6 +486,8 @@ class DoubaoCDP:
         # 指定会话：先切过去，再走原来的发送流程
         if conversation_id:
             self.open_conversation(conversation_id)
+        elif mode:
+            self.ensure_new_page(mode)
 
         if cancel_check and cancel_check():
             raise CancelledError("请求在发送前被取消")
@@ -392,18 +497,22 @@ class DoubaoCDP:
         #    改为在下面以「本轮提问气泡出现」为锚点，只取它之后的节点。
 
         # 2. 确认输入框存在
+        # 优先锚定 chat_input_input：工作模式页面上还有文档编辑器，
+        # 全页的 contenteditable 能到几百个，直接取第一个可能抓到隐藏编辑器。
+        INPUT = ("document.querySelector('[data-testid=\"chat_input_input\"]')"
+                 " || document.querySelector('[contenteditable=\"true\"]')")
         has_box = self.ev(
-            "document.querySelectorAll('[contenteditable=\"true\"]').length > 0")
+            f"!!({INPUT})")
         if not has_box:
             raise CDPError("找不到输入框，客户端界面可能未就绪或是登录页")
 
         # 3. 聚焦 + 输入
-        self.ev("""
-        (() => {
-          const el = document.querySelector('[contenteditable="true"]');
+        self.ev(f"""
+        (() => {{
+          const el = {INPUT};
           el.focus(); el.click();
           return 'ok';
-        })()
+        }})()
         """)
         time.sleep(0.6)
 
@@ -411,18 +520,18 @@ class DoubaoCDP:
         time.sleep(0.8)
 
         # 4. 关键：派发 input 事件，让前端框架感知
-        ok = self.ev("""
-        (() => {
-          const el = document.querySelector('[contenteditable="true"]');
+        ok = self.ev(f"""
+        (() => {{
+          const el = {INPUT};
           if (!el) return 'no-el';
           const txt = el.innerText || el.textContent || '';
-          el.dispatchEvent(new InputEvent('input', {
+          el.dispatchEvent(new InputEvent('input', {{
             bubbles: true, cancelable: true,
             inputType: 'insertText', data: txt
-          }));
-          el.dispatchEvent(new Event('change', {bubbles: true}));
+          }}));
+          el.dispatchEvent(new Event('change', {{bubbles: true}}));
           return 'ok:' + txt.length;
-        })()
+        }})()
         """)
         if not str(ok).startswith("ok:"):
             raise CDPError(f"输入事件派发失败: {ok}")

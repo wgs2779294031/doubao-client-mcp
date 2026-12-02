@@ -45,7 +45,24 @@ def main() -> int:
             print(f"FAIL {name}: url={url!r} want={want!r} got={got!r}")
         else:
             print(f"ok   {name}")
-    print(f"\n{len(CASES) - bad}/{len(CASES)} 通过")
+
+    # 模式参数校验要在连 CDP 之前完成：非法值直接报错，不会去碰客户端
+    from doubao_client_mcp.cdp_client import CDPError, DoubaoCDP
+    try:
+        DoubaoCDP().ensure_new_page("bogus")
+        bad += 1
+        print("FAIL 非法模式没有被拒绝")
+    except CDPError as e:
+        if "未知模式" in str(e):
+            print("ok   非法模式被拒绝（未连接客户端）")
+        else:
+            bad += 1
+            print(f"FAIL 非法模式的报错不对: {e}")
+    except Exception as e:
+        bad += 1
+        print(f"FAIL 非法模式抛了别的异常: {type(e).__name__}: {e}")
+
+    print(f"\n{len(CASES) + 1 - bad}/{len(CASES) + 1} 通过")
     return 1 if bad else 0
 
 

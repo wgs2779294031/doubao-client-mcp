@@ -9,8 +9,9 @@
 
 ## Features
 
-- `doubao_ask(question, conversation_id?)` — 把问题发给真实的桌面客户端，返回回复正文；
-  传 `conversation_id` 就在指定会话里继续提问
+- `doubao_ask(question, mode?, conversation_id?)` — 把问题发给真实的桌面客户端，返回回复正文；
+  **默认在工作模式（办公任务）里新建**，`mode="chat"` 才是普通对话；
+  传 `conversation_id` 就在指定会话里继续（类型跟随该会话）
 - `doubao_ask_file(question, path)` — 传本地路径，豆包自己去读文件或目录（实测 3–5 分钟）
 - `doubao_conversations(limit, keyword?)` — 列出侧边栏会话（标题 + ID），拿 ID 去接续对话
 - `doubao_conversation()` — 当前打开的是哪个会话
@@ -26,7 +27,8 @@
 
 **已经做到**
 
-- 向**当前打开的会话**发送一条纯文本消息，等待并返回这一轮的回复正文
+- 向会话发送一条纯文本消息，等待并返回这一轮的回复正文
+- **默认走工作模式（办公任务）**：新建会话时先切到「工作」，豆包带文档编辑器、工具链和本机文件权限跑任务；`mode="chat"` 可退回到普通对话
 - **指定会话继续聊**：传 `conversation_id`，先切过去再发，原会话上下文保留；返回值带回 `conversation_id`
 - **枚举侧边栏会话**：标题 + ID，可按关键词过滤（只读，不动界面）
 - `doubao_ask_file` 把本地路径写进问题，由豆包自己去读（文件或目录；能否解析取决于豆包自身能力）
@@ -39,7 +41,7 @@
 |---|---|
 | 指定某一条对话 | ✅ 按 ID 切换（侧边栏可见的会话实测 1.3 秒；不在侧边栏的走 `Page.navigate` 兜底，未逐一验证） |
 | 列出 / 读取历史 | 🟡 能列标题和 ID，**不能导出历史消息正文**；列表只覆盖侧边栏已加载的部分 |
-| 新建会话 | ❌ 不主动新建，多次调用会累积在同一串对话上下文里 |
+| 新建会话 | ✅ 默认新建工作模式（办公任务），`mode="chat"` 新建普通对话；每次调用都会新开一个 |
 | 上传附件 | ❌ 不能往输入框塞图片或文件；`ask_file` 是让豆包读本机路径，不是发附件 |
 | 切模型 / 深度思考 / 联网开关 | ❌ 完全跟随客户端当前设置 |
 | 流式输出 / 中途取消 | 🟡 取消已支持（停止等待并回 -32800），但撤回不了已经发出的消息，也拿不到增量 |
@@ -55,7 +57,8 @@
 本项目通过 CDP（Chrome DevTools Protocol）控制客户端，把它封装成 MCP 工具：
 
 ```python
-doubao_ask(question)                              # 当前会话里提问
+doubao_ask(question)                              # 默认新建工作模式任务
+doubao_ask(question, mode="chat")                 # 普通对话
 doubao_ask(question, conversation_id="384...")    # 指定会话继续聊
 doubao_conversations(limit=20)                    # 列侧边栏会话，拿 ID
 doubao_conversation()                             # 现在在哪个会话
@@ -229,6 +232,20 @@ Input.dispatchKeyEvent(key='Enter')
 `message_content`，最后才用模糊匹配；并以本轮提问气泡为锚点，只取 DOM 顺序在其之后的节点。
 只靠"长度最长 + y 最大"会在页面滚动时抓到 `message-list`，把历史对话当成回复。
 
+### 工作模式怎么进
+
+客户端里「对话」和「工作」不是两个窗口，而是新建页 `/chat` 上的一个胶囊开关
+（`conversation-mode-switch`），滑块 `translateX` 为 0 表示对话、一个按钮宽表示工作。
+它只在新建页出现；一旦进入某个会话（`/chat/<id>`），类型就固定了，页面里没有这个开关。
+
+所以自动化只有两条路：点侧边栏的「新工作任务」按钮进新建页，或在新建页里点胶囊切一下。
+前者是 `div` + React 事件，`element.click()` 不触发，必须用 `Input.dispatchMouseEvent`
+发真实的 `mousePressed` / `mouseReleased`。
+
+进了工作模式，页面会多出文档编辑器（`flow_doc_editor`）和右侧产物面板，
+全页 `contenteditable` 元素能到几百个——输入框不能再靠「取第一个 contenteditable」，
+要锚定 `[data-testid="chat_input_input"]`。
+
 ## 文件结构
 
 ```
@@ -275,6 +292,22 @@ Input.dispatchKeyEvent(key='Enter')
   正确返回"收到"，且 `conversation_id` 与请求一致（未串到其他会话）
 
 ## 变更记录
+
+**2026-12-03 · v1.3.0 默认工作模式（办公任务）**
+
+- `doubao_ask` 新增 `mode`（`work` / `chat`，默认 `work`）。新建会话时默认落在
+  「工作模式」：带文档编辑器、右侧产物面板和本机文件权限，适合真的干活；
+  `mode="chat"` 才退回普通对话。传了 `conversation_id` 时忽略 `mode`——会话类型是自带的。
+- 模式切换没有快捷键也没有路由：新建页 `/chat` 的输入框上方有个胶囊
+  （`conversation-mode-switch`），滑块用 `translateX` 表示选中项，0 是对话、一个按钮宽是工作。
+  已存在的会话页没有这个胶囊，所以「模式」只对新建生效。
+- 侧边栏 `create_office_task_button`（新工作任务）是 `div` + React 事件，
+  `element.click()` 实测无反应，必须用 `Input.dispatchMouseEvent` 派发真实鼠标事件。
+- 工作模式页面上有文档编辑器，全页 `contenteditable` 能到几百个；输入框选择器从
+  「第一个 contenteditable」改为锚定 `[data-testid="chat_input_input"]`。
+- 实测：`mode=work` 端到端跑通，新建一个工作模式任务，问「只回复两个字：办公」，
+  返回「办公」。工作模式的会话 URL 与对话一致（`/chat/<id>`），回复节点也仍是
+  `message_text_content`，所以发送/提取逻辑复用。
 
 **2026-12-03 · v1.2.0 协议层：并发 + 取消 + 版本协商**
 

@@ -40,7 +40,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 from .cdp_client import DoubaoCDP, CDPError, CancelledError, DEFAULT_CDP_PORT, CLIENT_EXE
 
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.3.0"
 
 # 本服务真实支持的协议版本，从新到旧。握手时：客户端报的版本在表里就回它，
 # 不在表里就回我们的最高版本，由客户端决定要不要继续——不能把客户端的版本原样抄回去。
@@ -68,8 +68,11 @@ TOOLS = [
             "图片视频生成、操作浏览器与桌面软件等能力，"
             "适合处理需要多步执行或需要访问本机的复杂任务。"
             "传 conversation_id 可在指定会话里继续提问（保留该会话上下文），"
-            "不传则在当前会话里发；返回值会带上本次所在的 conversation_id，"
+            "不传则新建一个会话；返回值会带上本次所在的 conversation_id，"
             "下一轮把它传回来即可连续对话。"
+            "mode 决定新建哪种会话：默认 work（工作模式/办公任务，能读写本地文件、"
+            "跑多步任务、产出文档），chat 是普通对话。既有会话的类型是自带的，"
+            "传了 conversation_id 时 mode 被忽略。"
             "协议层已改为并发处理：本工具跑着的时候，其他请求照常响应；"
             "但豆包窗口只有一个，多个 ask 会排队执行。"
             "客户端发 notifications/cancelled 可中止等待（返回 -32800），"
@@ -89,6 +92,16 @@ TOOLS = [
                         "给了会先切换到该会话再提问；不传就发在当前会话。"
                         "ID 可从 doubao_conversations 或上一次 doubao_ask 的返回值里拿。"
                     )
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["work", "chat"],
+                    "description": (
+                        "新建会话的模式，默认 work（工作模式/办公任务，"
+                        "能读写本机文件、跑多步任务、产出文档）。"
+                        "chat 是普通对话。传了 conversation_id 时忽略。"
+                    ),
+                    "default": "work"
                 },
                 "timeout": {
                     "type": "integer",
@@ -195,16 +208,19 @@ TOOLS = [
 # ─────────────────────────── 工具实现 ───────────────────────────
 
 def tool_doubao_ask(question: str, timeout: int = 300,
-                    conversation_id: str = "", cancel=None) -> dict:
+                    conversation_id: str = "", cancel=None,
+                    mode: str = "work") -> dict:
     try:
         with DoubaoCDP() as db:
             ans = db.ask(question, timeout=timeout,
                          conversation_id=(conversation_id or None),
-                         cancel_check=cancel)
+                         cancel_check=cancel,
+                         mode=(None if conversation_id else mode))
             conv = db.current_conversation()
         return {
             "ok": True,
             "answer": ans,
+            "mode": mode if not conversation_id else None,
             "conversation_id": conv.get("conversation_id"),
             "conversation_title": conv.get("title"),
         }
@@ -308,7 +324,7 @@ CDP_TOOLS = {
 DISPATCH = {
     "doubao_ask": lambda a, c=None: tool_doubao_ask(
         a.get("question", ""), int(a.get("timeout", 300)),
-        a.get("conversation_id", ""), c),
+        a.get("conversation_id", ""), c, a.get("mode", "work")),
     "doubao_ask_file": lambda a, c=None: tool_doubao_ask_file(
         a.get("question", ""), a.get("path", ""), int(a.get("timeout", 600)),
         a.get("conversation_id", ""), c),

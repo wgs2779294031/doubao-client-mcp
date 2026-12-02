@@ -12,7 +12,7 @@
 
 ## 提供的工具（MCP over stdio，共 6 个）
 
-- `doubao_ask(question: str, conversation_id?: str) -> str` — 提问并返回回复正文；常见耗时 10–30 秒。传 `conversation_id` 会先切到该会话再发，保留其上下文。
+- `doubao_ask(question: str, mode?: "work"|"chat", conversation_id?: str) -> str` — 提问并返回回复正文；常见耗时 10–30 秒。默认新建**工作模式（办公任务）**：带文档编辑器、产物面板和本机文件权限；`mode="chat"` 才是普通对话。传 `conversation_id` 时在该会话继续，`mode` 被忽略。
 - `doubao_ask_file(question: str, path: str) -> str` — 传本地文件或目录路径，由豆包自己读取；实测 3–5 分钟。
 - `doubao_conversations(limit?: int, keyword?: str) -> list` — 列出侧边栏会话（标题 + conversation_id），只读，不切界面。
 - `doubao_conversation() -> dict` — 查当前打开的是哪个会话。
