@@ -26,7 +26,9 @@ import sys
 import os
 import json
 import time
+import threading
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 
 # stdio 必须固定 UTF-8：Windows 上按区域设置可能退化成 GBK，
 # 豆包的回复里带 emoji 或生僻符号时会直接 UnicodeEncodeError。
@@ -36,7 +38,24 @@ for _stream in (sys.stdout, sys.stderr):
     except Exception:
         pass
 
-from .cdp_client import DoubaoCDP, CDPError, DEFAULT_CDP_PORT, CLIENT_EXE
+from .cdp_client import DoubaoCDP, CDPError, CancelledError, DEFAULT_CDP_PORT, CLIENT_EXE
+
+SERVER_VERSION = "1.2.0"
+
+# 本服务真实支持的协议版本，从新到旧。握手时：客户端报的版本在表里就回它，
+# 不在表里就回我们的最高版本，由客户端决定要不要继续——不能把客户端的版本原样抄回去。
+SUPPORTED_PROTOCOLS = ["2026-07-28", "2025-11-25", "2025-06-18", "2024-11-05"]
+LATEST_PROTOCOL = SUPPORTED_PROTOCOLS[0]
+
+
+def negotiate_protocol(want: str) -> str:
+    """握手版本协商：客户端报的版本我们支持就回它，否则回我们的最高版本。
+
+    规范要求服务端回自己支持的版本，由客户端决定继续还是断开；
+    把客户端的版本原样抄回去等于虚报能力。
+    """
+    want = (want or "").strip()
+    return want if want in SUPPORTED_PROTOCOLS else LATEST_PROTOCOL
 
 
 # ─────────────────────────── 工具定义 ───────────────────────────
@@ -51,8 +70,10 @@ TOOLS = [
             "传 conversation_id 可在指定会话里继续提问（保留该会话上下文），"
             "不传则在当前会话里发；返回值会带上本次所在的 conversation_id，"
             "下一轮把它传回来即可连续对话。"
-            "注意：本工具是同步阻塞实现，调用期间服务端不处理其他请求；"
-            "单次可能耗时几十秒到几分钟，接入方必须放宽请求超时。"
+            "协议层已改为并发处理：本工具跑着的时候，其他请求照常响应；"
+            "但豆包窗口只有一个，多个 ask 会排队执行。"
+            "客户端发 notifications/cancelled 可中止等待（返回 -32800），"
+            "已经发出去的那条消息不会撤回。"
         ),
         "inputSchema": {
             "type": "object",
@@ -85,7 +106,8 @@ TOOLS = [
             "豆包运行在本机，可以直接访问文件系统——"
             "传一个路径给它，它会自己去读。"
             "支持目录（会列出并逐个分析）和单个文件。"
-            "注意：同步阻塞，读目录/分析图片实测 3–5 分钟，接入方超时建议不少于 600 秒。"
+            "读目录/分析图片实测 3–5 分钟，接入方仍需放宽单次请求超时；"
+            "但这期间其他工具调用不再被堵住，也可以用取消通知中止等待。"
         ),
         "inputSchema": {
             "type": "object",
@@ -173,11 +195,12 @@ TOOLS = [
 # ─────────────────────────── 工具实现 ───────────────────────────
 
 def tool_doubao_ask(question: str, timeout: int = 300,
-                    conversation_id: str = "") -> dict:
+                    conversation_id: str = "", cancel=None) -> dict:
     try:
         with DoubaoCDP() as db:
             ans = db.ask(question, timeout=timeout,
-                         conversation_id=(conversation_id or None))
+                         conversation_id=(conversation_id or None),
+                         cancel_check=cancel)
             conv = db.current_conversation()
         return {
             "ok": True,
@@ -185,6 +208,8 @@ def tool_doubao_ask(question: str, timeout: int = 300,
             "conversation_id": conv.get("conversation_id"),
             "conversation_title": conv.get("title"),
         }
+    except CancelledError:
+        raise
     except CDPError as e:
         return {"ok": False, "error": str(e), "hint": _hint()}
     except Exception as e:
@@ -220,15 +245,18 @@ def tool_doubao_conversation() -> dict:
 
 
 def tool_doubao_ask_file(question: str, path: str, timeout: int = 600,
-                         conversation_id: str = "") -> dict:
+                         conversation_id: str = "", cancel=None) -> dict:
     if not os.path.exists(path):
         return {"ok": False, "error": f"路径不存在: {path}"}
     prompt = f"请读取这个本地路径：{path}\n\n{question}"
     try:
         with DoubaoCDP() as db:
             ans = db.ask(prompt, timeout=timeout,
-                         conversation_id=(conversation_id or None))
+                         conversation_id=(conversation_id or None),
+                         cancel_check=cancel)
         return {"ok": True, "answer": ans, "path": path}
+    except CancelledError:
+        raise
     except CDPError as e:
         return {"ok": False, "error": str(e), "hint": _hint()}
     except Exception as e:
@@ -269,27 +297,45 @@ def _hint() -> str:
     )
 
 
+# 会独占豆包窗口的工具。窗口只有一个，所以这些必须串行；
+# 串行靠锁，不靠单线程读循环——否则一个三分钟的 ask 会把整个服务堵死。
+CDP_TOOLS = {
+    "doubao_ask", "doubao_ask_file",
+    "doubao_conversations", "doubao_conversation",
+    "doubao_status", "doubao_launch",
+}
+
 DISPATCH = {
-    "doubao_ask": lambda a: tool_doubao_ask(
+    "doubao_ask": lambda a, c=None: tool_doubao_ask(
         a.get("question", ""), int(a.get("timeout", 300)),
-        a.get("conversation_id", "")),
-    "doubao_ask_file": lambda a: tool_doubao_ask_file(
+        a.get("conversation_id", ""), c),
+    "doubao_ask_file": lambda a, c=None: tool_doubao_ask_file(
         a.get("question", ""), a.get("path", ""), int(a.get("timeout", 600)),
-        a.get("conversation_id", "")),
-    "doubao_conversations": lambda a: tool_doubao_conversations(
+        a.get("conversation_id", ""), c),
+    "doubao_conversations": lambda a, c=None: tool_doubao_conversations(
         int(a.get("limit", 20)), a.get("keyword", "")),
-    "doubao_conversation": lambda a: tool_doubao_conversation(),
-    "doubao_status": lambda a: tool_doubao_status(),
-    "doubao_launch": lambda a: tool_doubao_launch(int(a.get("port", DEFAULT_CDP_PORT))),
+    "doubao_conversation": lambda a, c=None: tool_doubao_conversation(),
+    "doubao_status": lambda a, c=None: tool_doubao_status(),
+    "doubao_launch": lambda a, c=None: tool_doubao_launch(int(a.get("port", DEFAULT_CDP_PORT))),
 }
 
 
 # ─────────────────────────── MCP stdio 协议 ───────────────────────────
 
+# 多个工作线程会同时写 stdout，必须加锁，否则两行 JSON 会交错成废数据
+_WRITE_LOCK = threading.Lock()
+# 豆包窗口级互斥：同一时刻只允许一个工具真的去操作界面
+_CDP_LOCK = threading.Lock()
+# 已取消的请求 id 集合
+_CANCEL_LOCK = threading.Lock()
+_CANCELLED = set()
+
+
 def _send(obj: dict):
     data = json.dumps(obj, ensure_ascii=False)
-    sys.stdout.write(data + "\n")
-    sys.stdout.flush()
+    with _WRITE_LOCK:
+        sys.stdout.write(data + "\n")
+        sys.stdout.flush()
 
 
 def _reply(mid, result=None, error=None):
@@ -301,66 +347,124 @@ def _reply(mid, result=None, error=None):
     _send(msg)
 
 
+def _mark_cancelled(mid):
+    with _CANCEL_LOCK:
+        _CANCELLED.add(mid)
+
+
+def _is_cancelled(mid) -> bool:
+    with _CANCEL_LOCK:
+        return mid in _CANCELLED
+
+
+def _clear_cancelled(mid):
+    with _CANCEL_LOCK:
+        _CANCELLED.discard(mid)
+
+
 def _log(text: str):
     """日志走 stderr，不污染 stdout 的 JSON-RPC 流"""
-    sys.stderr.write(f"[doubao-mcp] {text}\n")
-    sys.stderr.flush()
+    with _WRITE_LOCK:
+        sys.stderr.write(f"[doubao-mcp] {text}\n")
+        sys.stderr.flush()
+
+
+def _handle_tool_call(mid, params):
+    """在工作线程里跑。协议层不阻塞，界面层由 _CDP_LOCK 串行。"""
+    name = params.get("name")
+    args = params.get("arguments") or {}
+    fn = DISPATCH.get(name)
+    if not fn:
+        _reply(mid, {"content": [{"type": "text", "text": f"未知工具: {name}"}],
+                     "isError": True})
+        return
+    _log(f"call {name} #{mid} {json.dumps(args, ensure_ascii=False)[:200]}")
+    cancel = lambda: _is_cancelled(mid)
+    try:
+        if cancel():
+            _reply(mid, error={"code": -32800, "message": "请求已取消"})
+            return
+        if name in CDP_TOOLS:
+            # 排队期间也要能被取消：不能死等锁
+            while not _CDP_LOCK.acquire(timeout=0.5):
+                if cancel():
+                    _reply(mid, error={"code": -32800, "message": "请求已取消（排队中）"})
+                    return
+            try:
+                out = fn(args, cancel)
+            finally:
+                _CDP_LOCK.release()
+        else:
+            out = fn(args, cancel)
+
+        if out is None:
+            out = {"ok": False, "error": "工具没有返回结果"}
+        text = json.dumps(out, ensure_ascii=False, indent=1)
+        _reply(mid, {
+            "content": [{"type": "text", "text": text}],
+            "isError": not out.get("ok", True),
+        })
+    except CancelledError as e:
+        # 取消不是“工具失败”，用 JSON-RPC 的 -32800 单独表示
+        _reply(mid, error={"code": -32800, "message": str(e)})
+    except Exception as e:
+        out = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        _reply(mid, {"content": [{"type": "text",
+                                  "text": json.dumps(out, ensure_ascii=False)}],
+                     "isError": True})
+    finally:
+        _clear_cancelled(mid)
 
 
 def serve():
-    _log("MCP server starting (stdio)")
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            req = json.loads(line)
-        except Exception as e:
-            _log(f"parse error: {e}")
-            continue
-
-        method = req.get("method")
-        mid = req.get("id")
-        params = req.get("params") or {}
-
-        # 通知类（无 id）
-        if mid is None:
-            continue
-
-        if method == "initialize":
-            # 回显客户端请求的协议版本：本服务只暴露 tools，各版本差别不影响功能。
-            # 固定返回旧版本会让严格校验的客户端直接断开。
-            proto = (params.get("protocolVersion") or "").strip() or "2024-11-05"
-            _reply(mid, {
-                "protocolVersion": proto,
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "doubao-client", "version": "1.1.0"},
-            })
-        elif method == "tools/list":
-            _reply(mid, {"tools": TOOLS})
-        elif method == "tools/call":
-            name = params.get("name")
-            args = params.get("arguments") or {}
-            fn = DISPATCH.get(name)
-            if not fn:
-                _reply(mid, {"content": [{"type": "text",
-                                          "text": f"未知工具: {name}"}],
-                             "isError": True})
+    _log(f"MCP server starting (stdio), server {SERVER_VERSION}, "
+         f"protocol <= {LATEST_PROTOCOL}")
+    pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="rpc")
+    try:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
                 continue
-            _log(f"call {name} {json.dumps(args, ensure_ascii=False)[:200]}")
             try:
-                out = fn(args)
+                req = json.loads(line)
             except Exception as e:
-                out = {"ok": False, "error": f"{type(e).__name__}: {e}"}
-            text = json.dumps(out, ensure_ascii=False, indent=1)
-            _reply(mid, {
-                "content": [{"type": "text", "text": text}],
-                "isError": not out.get("ok", True),
-            })
-        elif method == "ping":
-            _reply(mid, {})
-        else:
-            _reply(mid, error={"code": -32601, "message": f"未知方法: {method}"})
+                _log(f"parse error: {e}")
+                continue
+
+            method = req.get("method")
+            mid = req.get("id")
+            params = req.get("params") or {}
+
+            # 通知类：没有 id，按规范不需要回。唯独取消必须立刻记下来，
+            # 否则客户端点了停止，工作线程还在那儿慢跑。
+            if mid is None:
+                if method == "notifications/cancelled":
+                    rid = params.get("requestId")
+                    if rid is not None:
+                        _mark_cancelled(rid)
+                        _log(f"cancel #{rid}")
+                continue
+
+            if method == "initialize":
+                _reply(mid, {
+                    "protocolVersion": negotiate_protocol(
+                        params.get("protocolVersion")),
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "doubao-client", "version": SERVER_VERSION},
+                })
+            elif method == "tools/list":
+                _reply(mid, {"tools": TOOLS})
+            elif method == "tools/call":
+                # 丢给线程池：读循环立刻回去读下一行，长任务不再堵住协议层
+                pool.submit(_handle_tool_call, mid, params)
+            elif method == "ping":
+                # 2026-07-28 版规范已删除 ping（保活交给传输层）。
+                # 留着只为兼容旧客户端，不再算作能力声明。
+                _reply(mid, {})
+            else:
+                _reply(mid, error={"code": -32601, "message": f"未知方法: {method}"})
+    finally:
+        pool.shutdown(wait=True)
 
 
 def cli():
@@ -379,7 +483,7 @@ def cli():
         if not fn:
             print(f"未知工具: {name}")
             sys.exit(1)
-        out = fn(args)
+        out = fn(args, None)
         print(json.dumps(out, ensure_ascii=False, indent=1))
         return
     serve()

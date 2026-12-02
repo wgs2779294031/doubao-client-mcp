@@ -75,6 +75,14 @@ class CDPError(RuntimeError):
     pass
 
 
+class CancelledError(CDPError):
+    """调用方主动取消（MCP 的 notifications/cancelled）。
+
+    单独一个类型，方便服务端把它映射成 JSON-RPC 的 -32800，
+    而不是当成普通的“调用失败”。
+    """
+
+
 class DoubaoCDP:
     """连接豆包客户端"""
 
@@ -355,7 +363,8 @@ class DoubaoCDP:
     # ---------- 核心：发消息 ----------
 
     def ask(self, question: str, timeout: int = 300,
-            wait_settle: int = 6, conversation_id: str = None) -> str:
+            wait_settle: int = 6, conversation_id: str = None,
+            cancel_check=None) -> str:
         """
         发一条消息并等待回复
 
@@ -364,6 +373,9 @@ class DoubaoCDP:
         wait_settle: 捕获到响应后再等几秒，让流式输出结束
         conversation_id: 指定会话 ID；给了就先切过去再发，
                          不传则在当前会话里发（新会话由豆包自己创建）
+        cancel_check: 可选的无参回调，返回 True 表示调用方已取消。
+                      只在等待回复的轮询里检查（每轮 2 秒一次），
+                      不会中断已经开始的那次发送。
         """
         if not self.ws:
             self.connect()
@@ -371,6 +383,9 @@ class DoubaoCDP:
         # 指定会话：先切过去，再走原来的发送流程
         if conversation_id:
             self.open_conversation(conversation_id)
+
+        if cancel_check and cancel_check():
+            raise CancelledError("请求在发送前被取消")
 
         # 1. 不做基线快照了：整段历史在路由切换/重渲染时会被重建，
         #    data-* 标记和文本快照都会失效（实测切会话时正是这样把旧回答当成了新回答）。
@@ -444,6 +459,8 @@ class DoubaoCDP:
 
         while time.time() - start < timeout:
             time.sleep(2)
+            if cancel_check and cancel_check():
+                raise CancelledError("请求被调用方取消")
             text, seen = self._pick_answer(self._nodes(), question)
             seen_question = seen_question or seen
             if not text:

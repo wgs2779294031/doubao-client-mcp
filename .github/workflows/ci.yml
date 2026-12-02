@@ -33,5 +33,8 @@ jobs:
       - name: Conversation id parsing
         run: python tests/test_conversation.py
 
+      - name: Protocol concurrency and cancellation
+        run: python tests/test_protocol.py
+
       - name: MCP protocol smoke test
         run: python tests/test_mcp_stdio.py
