@@ -43,7 +43,7 @@ for _stream in (sys.stdout, sys.stderr):
 from .cdp_client import (DoubaoCDP, CDPError, CancelledError, StillRunning,
                          NeedsChoice, DEFAULT_CDP_PORT, CLIENT_EXE)
 
-SERVER_VERSION = "1.8.0"
+SERVER_VERSION = "1.9.0"
 
 # 本服务真实支持的协议版本，从新到旧。握手时：客户端报的版本在表里就回它，
 # 不在表里就回我们的最高版本，由客户端决定要不要继续——不能把客户端的版本原样抄回去。
@@ -121,6 +121,14 @@ TOOLS = [
                         "可选，把这条任务归到哪个项目下（侧边栏那套项目分组，按名字前缀匹配）。"
                         "只在新建时有效，传了 conversation_id 就忽略。"
                     )
+                },
+                "restore": {
+                    "type": "boolean",
+                    "description": (
+                        "可选，跑完把界面切回调用前的那个会话（默认 false）。"
+                        "工作模式会新开会话并占住窗口，开着这个不打扰正在看的东西。"
+                    ),
+                    "default": False
                 },
                 "env": {
                     "type": "string",
@@ -242,15 +250,23 @@ TOOLS = [
             "properties": {
                 "choice": {
                     "type": "string",
-                    "description": "选项序号（如 \"2\"）或标题前缀（如 \"随便聊聊\"）"
+                    "description": "选项序号（如 \"2\"）或标题前缀（如 \"随便聊聊\"）；"
+                                   "都对不上时当成「自定义描述」自由输入"
+                },
+                "choices": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "可选，整套问卷一次答完：每项对应一次面板，多选写 \"1,3\"。"
+                        "给了这个就忽略 choice。"
+                    )
                 },
                 "timeout": {
                     "type": "integer",
                     "description": "选完之后最多等多少秒，默认 300",
                     "default": 300
                 }
-            },
-            "required": ["choice"]
+            }
         }
     },
     {
@@ -308,24 +324,39 @@ TOOLS = [
 def tool_doubao_ask(question: str, timeout: int = 300,
                     conversation_id: str = "", cancel=None,
                     mode: str = "work", model: str = "", files=None,
-                    env: str = "", permission: str = "", project: str = "") -> dict:
+                    env: str = "", permission: str = "", project: str = "",
+                    restore: bool = False) -> dict:
     try:
         with DoubaoCDP() as db:
-            ans = db.ask(question, timeout=timeout,
-                         conversation_id=(conversation_id or None),
-                         cancel_check=cancel,
-                         mode=(None if conversation_id else mode),
-                         model=(model or None),
-                         files=files or None,
-                         env=(env or None),
-                         permission=(permission or None),
-                         project=(project or None))
-            conv = db.current_conversation()
-            arts = getattr(db, "last_artifacts", []) or []
-            atts = getattr(db, "last_attachments", None)
-            env_now = getattr(db, "last_env", None)
-            perm_now = getattr(db, "last_permission", None)
-            proj_now = getattr(db, "last_project", None)
+            prev = ""
+            if restore and not conversation_id:
+                try:
+                    prev = (db.current_conversation() or {}).get("conversation_id") or ""
+                except Exception:
+                    prev = ""
+            try:
+                ans = db.ask(question, timeout=timeout,
+                             conversation_id=(conversation_id or None),
+                             cancel_check=cancel,
+                             mode=(None if conversation_id else mode),
+                             model=(model or None),
+                             files=files or None,
+                             env=(env or None),
+                             permission=(permission or None),
+                             project=(project or None))
+                conv = db.current_conversation()
+                arts = getattr(db, "last_artifacts", []) or []
+                atts = getattr(db, "last_attachments", None)
+                env_now = getattr(db, "last_env", None)
+                perm_now = getattr(db, "last_permission", None)
+                proj_now = getattr(db, "last_project", None)
+            finally:
+                # 任务跑完把窗口还给用户，别把人晾在新会话说
+                if prev:
+                    try:
+                        db.open_conversation(prev)
+                    except Exception:
+                        pass
         dirs = {os.path.dirname(a["path"]) for a in arts}
         note = None
         if not ans and arts:
@@ -401,20 +432,28 @@ def tool_doubao_wait(conversation_id: str = "", timeout: int = 600) -> dict:
         return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint()}
 
 
-def tool_doubao_choose(choice: str = "", timeout: int = 300) -> dict:
+def tool_doubao_choose(choice: str = "", timeout: int = 300,
+                       choices=None) -> dict:
     try:
         with DoubaoCDP() as db:
-            picked = db.pick_choice(choice)
-            res = db._wait_reply(timeout=timeout)
-            arts = res["artifacts"]
+            if choices:
+                # 整套问卷一次答完：每项对应一次面板，多选写 "1,3"
+                res = db.answer_choices(choices, timeout=timeout)
+                picked = "｜".join(f'{p["picked"]}({p["mode"]})'
+                                   for p in res["picked"])
+                answer, arts = res["answer"], res["artifacts"]
+            else:
+                p = db.pick_choice(choice)
+                r = db._wait_reply(timeout=timeout)
+                picked = f'{p["picked"]}({p["mode"]})'
+                answer, arts = r["answer"], r["artifacts"]
             conv = db.current_conversation()
         dirs = {os.path.dirname(a["path"]) for a in arts}
         return {
             "ok": True,
             "status": "done",
-            "choice": picked.get("picked"),
-            "choice_mode": picked.get("mode"),
-            "answer": res["answer"],
+            "choice": picked,
+            "answer": answer,
             "artifacts": arts,
             "artifact_dir": dirs.pop() if len(dirs) == 1 else None,
             "conversation_id": conv.get("conversation_id"),
@@ -543,7 +582,8 @@ DISPATCH = {
         a.get("question", ""), int(a.get("timeout", 300)),
         a.get("conversation_id", ""), c, a.get("mode", "work"),
         a.get("model", ""), a.get("files") or [],
-        a.get("env", ""), a.get("permission", ""), a.get("project", "")),
+        a.get("env", ""), a.get("permission", ""), a.get("project", ""),
+        bool(a.get("restore", False))),
     "doubao_ask_file": lambda a, c=None: tool_doubao_ask_file(
         a.get("question", ""), a.get("path", ""), int(a.get("timeout", 600)),
         a.get("conversation_id", ""), c),
@@ -552,7 +592,8 @@ DISPATCH = {
     "doubao_conversation": lambda a, c=None: tool_doubao_conversation(),
     "doubao_models": lambda a, c=None: tool_doubao_models(),
     "doubao_choose": lambda a, c=None: tool_doubao_choose(
-        a.get("choice", ""), int(a.get("timeout", 300))),
+        a.get("choice", ""), int(a.get("timeout", 300)),
+        a.get("choices") or []),
     "doubao_wait": lambda a, c=None: tool_doubao_wait(
         a.get("conversation_id", ""), int(a.get("timeout", 600))),
     "doubao_status": lambda a, c=None: tool_doubao_status(),

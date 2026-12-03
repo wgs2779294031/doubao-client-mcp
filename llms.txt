@@ -12,12 +12,12 @@
 
 ## 提供的工具（MCP over stdio，共 9 个）
 
-- `doubao_ask(question: str, mode?: "work"|"chat", model?: str, files?: list[str], env?: str, permission?: str, project?: str, conversation_id?: str) -> str` — 提问并返回回复正文；常见耗时 10–30 秒。默认新建**工作模式（办公任务）**：带文档编辑器、产物面板和本机文件权限；`mode="chat"` 才是普通对话。传 `conversation_id` 时在该会话继续，`mode`/`env`/`permission`/`project` 被忽略。`files` 是本地文件绝对路径，会真作为附件发进对话；`env` 取 local/cloud/设备名，`permission` 取 ask/auto/all，`project` 按名字前缀归组，三者只在新建时生效；工作模式新落盘的文件在返回值 `artifacts`（path/size/mtime）和 `artifact_dir` 里。
+- `doubao_ask(question: str, mode?: "work"|"chat", model?: str, files?: list[str], env?: str, permission?: str, project?: str, conversation_id?: str, restore?: bool) -> str` — 提问并返回回复正文；常见耗时 10–30 秒。默认新建**工作模式（办公任务）**：带文档编辑器、产物面板和本机文件权限；`mode="chat"` 才是普通对话。传 `conversation_id` 时在该会话继续，`mode`/`env`/`permission`/`project` 被忽略。`files` 是本地文件绝对路径，会真作为附件发进对话；`env` 取 local/cloud/设备名，`permission` 取 ask/auto/all，`project` 按名字前缀归组，三者只在新建时生效；工作模式新落盘的文件在返回值 `artifacts`（path/size/mtime）和 `artifact_dir` 里。
 - `doubao_ask_file(question: str, path: str) -> str` — 传本地文件或目录路径，由豆包自己读取；实测 3–5 分钟。
 - `doubao_conversations(limit?: int, keyword?: str) -> list` — 列出侧边栏会话（标题 + conversation_id），只读，不切界面。
 - `doubao_conversation() -> dict` — 查当前打开的是哪个会话。
 - `doubao_models() -> list` — 列出可选模型（带价格倍率标签），名字可直接传给 `model`。
-- `doubao_choose(choice: str, timeout?: int) -> dict` — 反问澄清弹出选项面板时选一个（序号或标题前缀，多选用 "1,3"），选完自动等任务跑完。
+- `doubao_choose(choice: str, timeout?: int, choices?: list[str]) -> dict` — 反问澄清弹出选项面板时选一个（序号或标题前缀，多选用 "1,3"；全对不上时整串当自定义描述），选完自动等任务跑完。传 `choices` 数组可一次答完整套问卷，每题一项，答案不够时停下交回剩余题。
 - `doubao_wait(conversation_id?: str, timeout?: int) -> dict` — 等一个还在跑的任务收尾，不发新消息；`doubao_ask` 返回 `status=running` 时用它接着等。
 - `doubao_status() -> dict` — 检查客户端是否在运行、CDP 是否可用。
 - `doubao_launch() -> dict` — 启动豆包客户端。
@@ -33,7 +33,7 @@
 - 不会主动新建会话，多次调用会累积在同一串对话上下文里。
 - 附件支持发进对话（`files`）；回复里的图片/卡片拿不到，只能靠工作模式回传落盘文件。
 - 模型能切（`model`，按会话生效），深度思考、联网开关、技能/插件仍跟随客户端当前设置。
-- 没有流式输出。取消时先试着点停止按钮、找不到就发 Esc，停没停以界面为准，已生成的部分拿不到。
+- 没有流式输出。取消时先点停止按钮（认得准）、找不到再发 Esc，返回真实 stopped；任务开工前的工具执行阶段界面没有停止按钮，已生成的部分拿不到。
 - 工作模式跑长任务时聊天区可能一直没有正文（结果直接写进文件）。`ask` 超时会返回 `status=running` 而不是报错，接 `doubao_wait` 继续等；重发同一个问题等于再问一遍。
 - 只返回文本，回复里的图片、卡片、引用链接不会带回。
 - 不能并发，并发会串消息。

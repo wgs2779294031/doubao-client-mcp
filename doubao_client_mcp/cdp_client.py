@@ -1053,6 +1053,10 @@ class DoubaoCDP:
             h = self._match_choice(data, w)
             (hits.append(h) if h else missing.append(w))
         if missing:
+            # 一个都对不上且只给了一项 → 当成自定义描述
+            if len(wants) == 1 and not data.get("multi"):
+                text = self._choose_custom(wants[0])
+                return {"picked": text, "mode": "custom"}
             titles = "、".join(f'{c["index"]}{c["title"]}' for c in data["choices"])
             raise CDPError(f"没有「{'、'.join(missing)}」。可选：{titles}")
         if not data.get("multi") and len(hits) > 1:
@@ -1087,6 +1091,96 @@ class DoubaoCDP:
             if key != before_key:
                 return {"picked": picked, "mode": "multi" if data.get("multi") else "single"}
         raise CDPError("点了选项但面板没动，可能没点中")
+
+    def _choose_custom(self, text: str) -> str:
+        """选项都不合适时，用面板底部的「自定义描述」输入框回答。
+
+        这个框和主输入框不是同一个元素，结构也没 testid，所以按
+        textarea / 文本框 / contenteditable 里带「自定义」提示的那个找。
+        """
+        rect = self.ev("""(() => {
+          const fs = document.querySelector('[class*="interaction-options"]');
+          const sec = fs ? (fs.closest('section') || fs.parentElement) : null;
+          if (!sec) return '';
+          const all = [...sec.querySelectorAll('textarea, input[type="text"], [contenteditable="true"]')]
+            .filter(e => e.offsetParent !== null);
+          if (!all.length) return '';
+          const hint = e => ((e.getAttribute('placeholder') || '') + ' '
+            + (e.getAttribute('aria-label') || '') + ' '
+            + (e.getAttribute('data-placeholder') || ''));
+          const el = all.find(e => /自定义|其他|补充|描述/.test(hint(e))) || all[all.length - 1];
+          const r = el.getBoundingClientRect();
+          return JSON.stringify({x: Math.round(r.x + r.width / 2),
+            y: Math.round(r.y + r.height / 2)});
+        })()""", timeout=6000)
+        if not rect:
+            raise CDPError("没找到「自定义描述」输入框，也许这个面板不支持自由输入")
+        p = json.loads(rect)
+        for t in ("mouseMoved", "mousePressed", "mouseReleased"):
+            self._call("Input.dispatchMouseEvent", {
+                "type": t, "x": p["x"], "y": p["y"],
+                "button": "left", "clickCount": 1}, timeout=6000)
+            time.sleep(0.15)
+        time.sleep(0.4)
+        self._call("Input.insertText", {"text": text})
+        time.sleep(0.5)
+        self.ev("""(() => {
+          const ae = document.activeElement;
+          if (!ae) return 'no';
+          const t = ae.innerText || ae.value || '';
+          ae.dispatchEvent(new InputEvent('input', {bubbles: true,
+            cancelable: true, inputType: 'insertText', data: t}));
+          ae.dispatchEvent(new Event('change', {bubbles: true}));
+          return 'ok';
+        })()""", timeout=6000)
+        time.sleep(0.5)
+        # 优先点面板里的发送/提交按钮，找不到就回车
+        clicked = self._click_nav(["发送", "提交", "确定", "继续"])
+        if not clicked:
+            for t in ("keyDown", "char", "keyUp"):
+                self._call("Input.dispatchKeyEvent", {
+                    "type": t, "windowsVirtualKeyCode": 13,
+                    "nativeVirtualKeyCode": 13, "key": "Enter",
+                    "code": "Enter", "text": "\r", "unmodifiedText": "\r"},
+                    timeout=6000)
+                time.sleep(0.12)
+        time.sleep(1.0)
+        if self.choices():
+            raise CDPError("自定义描述填了，但面板还在，可能没提交成功")
+        return text
+
+    def answer_choices(self, answers, timeout: int = 300) -> dict:
+        """按顺序把整套问卷答完。
+
+        answers 每项对应一次面板（多选写 "1,3"）。答完自动等结果；
+        答案不够时把当前这题交回去，不瞎填。
+        """
+        pending = [str(a) for a in (answers or [])]
+        picked = []
+        start = time.time()
+        while time.time() - start < timeout:
+            panel = self.choices()
+            if panel:
+                if not pending:
+                    raise NeedsChoice(
+                        "答案不够，还有题没答", question=panel.get("question", ""),
+                        choices=panel["choices"], multi=panel.get("multi", False),
+                        step=panel.get("step", ""))
+                picked.append(self.pick_choice(pending.pop(0)))
+                continue
+            try:
+                res = self._wait_reply(
+                    timeout=max(10, int(timeout - (time.time() - start))))
+            except NeedsChoice:
+                if pending:
+                    continue
+                raise
+            return {"picked": picked, "answer": res["answer"],
+                    "artifacts": res["artifacts"]}
+        raise StillRunning("问卷还没答完就超时了",
+                           progress=self.task_state(),
+                           conversation_id=(self.current_conversation() or {}).get(
+                               "conversation_id", ""))
 
     def _wait_reply(self, timeout: int = 300, cancel_check=None,
                     start: float = None) -> dict:
@@ -1143,16 +1237,24 @@ class DoubaoCDP:
           const m = b.match(/已处理\\s*(\\d+)\\s*分\\s*(\\d+)\\s*秒/);
           const secs = m ? (+m[1]) * 60 + (+m[2]) : null;
           const ph = (b.match(/继续处理任务中|正在写入文件|正在分析|正在生成/) || [''])[0];
-          return JSON.stringify({timer: m ? m[0] : '', seconds: secs, phase: ph});
+          const brk = document.querySelector('[data-testid*="break_button"]');
+          const brkVis = !!(brk && brk.offsetParent !== null
+                           && brk.getBoundingClientRect().width > 16);
+          return JSON.stringify({timer: m ? m[0] : '', seconds: secs, phase: ph,
+                                 break_visible: brkVis});
         })()""", timeout=8000)
         try:
             st = json.loads(raw) if raw else {}
         except Exception:
             st = {}
-        st["working"] = bool(st.get("timer"))
+        # 计时器是最可靠的判据；有些版本在「继续处理任务中」阶段不显示计时器，
+        # 但停止按钮还在，这时也算在跑，否则会误判成干完了。
+        st["working"] = bool(st.get("timer")) or (
+            bool(st.get("phase")) and bool(st.get("break_visible")))
         st.setdefault("timer", "")
         st.setdefault("phase", "")
         st.setdefault("seconds", None)
+        st.setdefault("break_visible", False)
         return st
 
     def collect_artifacts(self, since_ts: float = 0, limit: int = 20,
@@ -1213,21 +1315,112 @@ class DoubaoCDP:
         out.sort(key=lambda x: x["mtime"], reverse=True)
         return out[:limit]
 
-    def stop_generation(self) -> dict:
-        """尽力停掉当前正在生成的回复。
+    def _wait_not_working(self, sec: int = 6) -> bool:
+        """等界面不再显示「已处理 X 分」且停止按钮消失——用来验证停止到底成没成"""
+        deadline = time.time() + sec
+        calm = 0
+        while time.time() < deadline:
+            time.sleep(0.8)
+            st = self.task_state()
+            busy = st.get("working") or st.get("break_visible")
+            calm = 0 if busy else calm + 1
+            if calm >= 2:
+                return True
+        return False
 
-        实测结论：生成中的停止按钮**没有 data-testid 也没有 aria-label**
-        （有 testid 的 chat_input_send_button 在生成时反而是隐藏的），
-        所以这里不赌单一选择器，按顺序试：
-          1) 可见元素里 aria 或短文本含「停止 / 中断 / 终止」的，点它
-          2) 找不到就发 Esc（多数客户端把它绑成中止）
-        返回用了哪种方式，方便调用方判断是不是真的停了。
+    _CHIP_TIDS = ("chat_input_action_model", "chat_input_action_mode",
+                  "upload_file_button", "chat_input_send_button",
+                  "chat_input_question_close_button")
+
+    def _composer_right_button(self) -> dict:
+        """找输入框那一栏里的「停止」控件。
+
+        实测：生成时右端那个圆钮是 **div，不是 button**，所以按 button 找永远找不到；
+        它在部分版本里有 testid `chat_input_local_break_button`（没有 aria-label）。
+        先按 testid 精确命中；命中不了再按位置兜底（模型胶囊右边、非胶囊类的可见控件），
+        避免误点左边的「更多」菜单。
+        """
+        blacklist = json.dumps(list(self._CHIP_TIDS))
+        pos = self.ev("""(() => {
+          const bad = %s;
+          const pack = (e, kind) => {
+            const r = e.getBoundingClientRect();
+            return JSON.stringify({
+              x: Math.round(r.x + r.width / 2),
+              y: Math.round(r.y + r.height / 2),
+              tid: e.getAttribute('data-testid') || '',
+              aria: e.getAttribute('aria-label') || '',
+              kind: kind});
+          };
+          const brk = [...document.querySelectorAll('[data-testid*="break_button"]')]
+            .find(e => e.offsetParent !== null
+                    && e.getBoundingClientRect().width > 16);
+          if (brk) return pack(brk, 'break');
+
+          const inp = document.querySelector('[data-testid="chat_input_input"]');
+          if (!inp) return '';
+          let box = inp;
+          for (let i = 0; i < 10 && box.parentElement; i++) {
+            box = box.parentElement;
+            if (box.querySelector('[data-testid="chat_input_send_button"]')) break;
+          }
+          const chip = box.querySelector('[data-testid="chat_input_action_model"]');
+          const edge = chip ? chip.getBoundingClientRect().right : 0;
+          const cands = [...box.querySelectorAll('button, [role="button"], [class*="cursor-pointer"]')]
+            .filter(b => {
+              const r = b.getBoundingClientRect();
+              if (r.width < 20 || r.height < 20 || b.offsetParent === null) return false;
+              if (r.x < edge - 8) return false;
+              const tid = b.getAttribute('data-testid') || '';
+              if (bad.indexOf(tid) >= 0) return false;
+              return true;
+            }).sort((a, b) => b.getBoundingClientRect().x - a.getBoundingClientRect().x);
+          if (!cands.length) return '';
+          return pack(cands[0], 'pos');
+        })()""" % blacklist, timeout=6000)
+        if not pos:
+            return {}
+        try:
+            return json.loads(pos)
+        except Exception:
+            return {}
+
+    def _click_at(self, x: int, y: int) -> None:
+        """在页面上发一次真鼠标点击（React 只认这种，JS 的 click() 常常不灵）"""
+        for t in ("mouseMoved", "mousePressed", "mouseReleased"):
+            self._call("Input.dispatchMouseEvent", {
+                "type": t, "x": x, "y": y,
+                "button": "left", "clickCount": 1}, timeout=6000)
+            time.sleep(0.15)
+
+    def stop_generation(self) -> dict:
+        """尽力停掉当前正在跑的任务。
+
+        踩过的坑：
+          - 生成时右端那个停止钮是 div 不是 button，按 button 找永远找不到；
+            它有 testid `chat_input_local_break_button`，没有 aria-label。
+          - 界面上任何含「停止」的文本节点都可能命中历史消息，不能盲点，
+            只认真能点的元素（button / role=button / cursor-pointer）。
+          - 「继续处理任务中」阶段可能只有停止钮、没有计时器，
+            所以判「还在跑」要两个信号一起看。
+        顺序：精确 testid → 可点的「停止」类元素 → 位置兜底 → Esc。
+        每步点完都要等界面真的静下来才算成功。
         """
         if not self.ws:
             self.connect()
+
+        btn = self._composer_right_button()
+        if btn.get("kind") == "break":
+            self._click_at(btn["x"], btn["y"])
+            if self._wait_not_working(8):
+                return {"stopped": True, "method": "break-button", "button": btn}
+            return {"stopped": False, "method": "break-button", "button": btn,
+                    "note": "点了停止按钮，但界面还在跑"}
+
         clicked = self._click_rect(
             "(() => {"
-            "const hit = [...document.querySelectorAll('*')].find(e => {"
+            "const hit = [...document.querySelectorAll("
+            "  'button, [role=\"button\"], [class*=\"cursor-pointer\"]')].find(e => {"
             "  if (e.offsetParent === null) return false;"
             "  const a = e.getAttribute('aria-label') || '';"
             "  const t = (e.innerText || '').trim();"
@@ -1241,13 +1434,22 @@ class DoubaoCDP:
             " y: Math.round(r.y + r.height / 2)});"
             "})()")
         if clicked:
-            return {"stopped": True, "method": "click"}
+            if self._wait_not_working(5):
+                return {"stopped": True, "method": "click"}
+            return {"stopped": False, "method": "click",
+                    "note": "点到了「停止」类按钮，但界面还在跑"}
+
+        if btn:
+            self._click_at(btn["x"], btn["y"])
+            if self._wait_not_working(6):
+                return {"stopped": True, "method": "click-right", "button": btn}
+
         for t in ("keyDown", "keyUp"):
             self._call("Input.dispatchKeyEvent", {
                 "type": t, "windowsVirtualKeyCode": 27,
                 "key": "Escape", "code": "Escape"}, timeout=6000)
-        return {"stopped": True, "method": "escape",
-                "note": "没找到停止按钮，已发 Esc；是否真的停下以界面为准"}
+        return {"stopped": self._wait_not_working(4), "method": "escape",
+                "note": "没认出停止按钮，已发 Esc；是否真的停下以界面为准"}
 
     def _finish_answer(self, text: str, question: str, start: float) -> str:
         """剥元信息 + 顺手把产物收集好，放在 self.last_artifacts"""
@@ -1326,6 +1528,148 @@ class DoubaoCDP:
         }
 
     # ---------- 核心：发消息 ----------
+
+    _INPUT_SEL = ('document.querySelector(\'[data-testid="chat_input_input"]\')'
+                  ' || document.querySelector(\'[contenteditable="true"]\')')
+
+    def _focus_input(self) -> str:
+        """把光标放进输入框（要落到里面那个 ProseMirror，不是外层壳）。
+
+        外层 data-testid 的节点常常不可编辑，对壳调 focus() 没用，
+        insertText 会静默丢掉 —— 所以要先找到里面 contenteditable 的那个节点。
+        顺带把光标移到末尾，避免接着已有的字。
+        """
+        return self.ev(f"""(() => {{
+          const el = {self._INPUT_SEL};
+          if (!el) return 'no-el';
+          const t = el.querySelector('[contenteditable="true"]') || el;
+          t.focus();
+          const r = document.createRange();
+          r.selectNodeContents(t);
+          r.collapse(false);
+          const s = window.getSelection();
+          s.removeAllRanges();
+          s.addRange(r);
+          return document.activeElement === t ? 'ok' : 'unfocused';
+        }})()""")
+
+    def _compose_and_send(self, question: str) -> None:
+        """等输入框就绪 → 清空 → 聚焦塞字（没落地就重塞）→ 派发 input → 回车。
+
+        新建页刚跳过来时 tiptap 编辑器还没挂载，这时候 insertText 会直接丢掉，
+        所以塞完必须回读一次，空了就再塞。
+        """
+        ready = False
+        for _ in range(40):
+            if self.ev(f"(() => !!{self._INPUT_SEL})()", timeout=4000):
+                ready = True
+                break
+            time.sleep(0.25)
+        if not ready:
+            raise CDPError("输入框一直没出现")
+
+        # 上一次失败可能把字留在框里，不先清会和这次拼在一起
+        self._clear_input()
+
+        got = 0
+        for _ in range(3):
+            self._focus_input()
+            time.sleep(0.4)
+            self._call("Input.insertText", {"text": question})
+            time.sleep(0.5)
+            got = self.ev(f"""(() => {{
+              const el = {self._INPUT_SEL};
+              return el ? (el.innerText || '').trim().length : 0;
+            }})()""") or 0
+            if got:
+                break
+            time.sleep(0.5)
+        if not got:
+            raise CDPError("文字没能放进输入框")
+
+        time.sleep(0.4)
+
+        # 关键：派发 input 事件，让前端框架感知。
+        # 少了这步，React 内部状态不更新，回车时它认为输入框是空的。
+        ok = self.ev(f"""
+        (() => {{
+          const el = {self._INPUT_SEL};
+          if (!el) return 'no-el';
+          const txt = el.innerText || el.textContent || '';
+          el.dispatchEvent(new InputEvent('input', {{
+            bubbles: true, cancelable: true,
+            inputType: 'insertText', data: txt
+          }}));
+          el.dispatchEvent(new Event('change', {{bubbles: true}}));
+          return 'ok:' + txt.length;
+        }})()
+        """)
+        if not str(ok).startswith("ok:"):
+            raise CDPError(f"输入事件派发失败: {ok}")
+
+        time.sleep(1.0)
+
+        # 回车前再聚焦一次：新建页加载时焦点经常跑回 body，
+        # 那时按 Enter 什么也不会发生（实测文字会一直留在框里）。
+        self._focus_input()
+        time.sleep(0.2)
+
+        for t in ("keyDown", "char", "keyUp"):
+            self._call("Input.dispatchKeyEvent", {
+                "type": t,
+                "windowsVirtualKeyCode": 13,
+                "nativeVirtualKeyCode": 13,
+                "key": "Enter",
+                "code": "Enter",
+                "text": "\r",
+                "unmodifiedText": "\r",
+            })
+            time.sleep(0.12)
+
+        # 回车没发出去就点发送按钮兜底（有文字时它是可见且可用的）
+        time.sleep(0.8)
+        left = self.ev(f"""(() => {{
+          const el = {self._INPUT_SEL};
+          return el ? (el.innerText || '').trim().length : 0;
+        }})()""")
+        if left:
+            pos = self.ev("""(() => {
+              const b = document.querySelector('[data-testid="chat_input_send_button"]');
+              if (!b || b.offsetParent === null) return '';
+              const r = b.getBoundingClientRect();
+              return JSON.stringify({
+                x: Math.round(r.x + r.width / 2),
+                y: Math.round(r.y + r.height / 2)});
+            })()""", timeout=6000)
+            if pos:
+                p = json.loads(pos)
+                for t in ("mouseMoved", "mousePressed", "mouseReleased"):
+                    self._call("Input.dispatchMouseEvent", {
+                        "type": t, "x": p["x"], "y": p["y"],
+                        "button": "left", "clickCount": 1}, timeout=6000)
+                    time.sleep(0.15)
+                time.sleep(0.6)
+
+    def _clear_input(self) -> None:
+        """把输入框清空（重发前用）：先全选再退格"""
+        self.ev(f"""(() => {{
+          const el = {self._INPUT_SEL};
+          if (!el) return 'no-el';
+          el.focus();
+          const sel = window.getSelection();
+          const r = document.createRange();
+          r.selectNodeContents(el);
+          sel.removeAllRanges(); sel.addRange(r);
+          return 'ok';
+        }})()""")
+        time.sleep(0.3)
+        for t in ("keyDown", "keyUp"):
+            self._call("Input.dispatchKeyEvent", {
+                "type": t, "windowsVirtualKeyCode": 8,
+                "key": "Backspace", "code": "Backspace"}, timeout=6000)
+            time.sleep(0.1)
+        time.sleep(0.5)
+
     def ask(self, question: str, timeout: int = 300,
             wait_settle: int = 6, conversation_id: str = None,
             cancel_check=None, mode: str = None,
@@ -1393,57 +1737,31 @@ class DoubaoCDP:
         # 2. 确认输入框存在
         # 优先锚定 chat_input_input：工作模式页面上还有文档编辑器，
         # 全页的 contenteditable 能到几百个，直接取第一个可能抓到隐藏编辑器。
-        INPUT = ("document.querySelector('[data-testid=\"chat_input_input\"]')"
-                 " || document.querySelector('[contenteditable=\"true\"]')")
-        has_box = self.ev(
-            f"!!({INPUT})")
+        has_box = self.ev(f"!!({self._INPUT_SEL})")
         if not has_box:
             raise CDPError("找不到输入框，客户端界面可能未就绪或是登录页")
 
-        # 3. 聚焦 + 输入
-        self.ev(f"""
-        (() => {{
-          const el = {INPUT};
-          el.focus(); el.click();
-          return 'ok';
-        }})()
-        """)
-        time.sleep(0.6)
+        # 3. 输入并回车
+        self._compose_and_send(question)
 
-        self._call("Input.insertText", {"text": question})
-        time.sleep(0.8)
-
-        # 4. 关键：派发 input 事件，让前端框架感知
-        ok = self.ev(f"""
-        (() => {{
-          const el = {INPUT};
-          if (!el) return 'no-el';
-          const txt = el.innerText || el.textContent || '';
-          el.dispatchEvent(new InputEvent('input', {{
-            bubbles: true, cancelable: true,
-            inputType: 'insertText', data: txt
-          }}));
-          el.dispatchEvent(new Event('change', {{bubbles: true}}));
-          return 'ok:' + txt.length;
-        }})()
-        """)
-        if not str(ok).startswith("ok:"):
-            raise CDPError(f"输入事件派发失败: {ok}")
-
-        time.sleep(1.0)
-
-        # 5. 回车发送
-        for t in ("keyDown", "char", "keyUp"):
-            self._call("Input.dispatchKeyEvent", {
-                "type": t,
-                "windowsVirtualKeyCode": 13,
-                "nativeVirtualKeyCode": 13,
-                "key": "Enter",
-                "code": "Enter",
-                "text": "\r",
-                "unmodifiedText": "\r",
-            })
-            time.sleep(0.12)
+        # 4. 确认这条真的发出去了：界面上要出现本轮提问气泡。
+        #    没出现多半是焦点丢了（工作模式页上 contenteditable 很多），
+        #    清空重发一次，比直接报错有用。
+        seen_question = False
+        for attempt in range(2):
+            wait = 8 if attempt == 0 else 6
+            deadline = time.time() + wait
+            while time.time() < deadline:
+                time.sleep(0.8)
+                _, seen = self._pick_answer(self._nodes(), question)
+                if seen:
+                    seen_question = True
+                    break
+            if seen_question:
+                break
+            if attempt == 0:
+                self._clear_input()
+                self._compose_and_send(question)
 
         # 6. 轮询等回复
         #
@@ -1459,7 +1777,6 @@ class DoubaoCDP:
         stable_rounds = 0
         quiet_rounds = 0
         best_text = ""
-        seen_question = False
 
         while time.time() - start < timeout:
             time.sleep(2)
