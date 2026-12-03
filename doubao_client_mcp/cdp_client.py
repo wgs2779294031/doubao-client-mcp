@@ -1497,7 +1497,7 @@ class DoubaoCDP:
             raise CDPError("自定义描述填了，但面板还在，可能没提交成功")
         return text
 
-    def answer_choices(self, answers, timeout: int = 300) -> dict:
+    def answer_choices(self, answers, timeout: int = 300, on_progress=None) -> dict:
         """按顺序把整套问卷答完。
 
         answers 每项对应一次面板（多选写 "1,3"）。答完自动等结果；
@@ -1518,7 +1518,8 @@ class DoubaoCDP:
                 continue
             try:
                 res = self._wait_reply(
-                    timeout=max(10, int(timeout - (time.time() - start))))
+                    timeout=max(10, int(timeout - (time.time() - start))),
+                    on_progress=on_progress)
             except NeedsChoice:
                 if pending:
                     continue

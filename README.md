@@ -15,7 +15,7 @@
   `env` / `permission` / `project` 决定这条任务跑在哪、有什么权限、归到哪个项目；
   传 `conversation_id` 就在指定会话里继续（类型跟随该会话）
 - **产物回传**：工作模式跑完会把落盘文件（路径/大小/时间）一起返回，`artifact_dir` 给目录
-- **进度通知**：`tools/call` 带上 `_meta.progressToken`，`doubao_ask` / `doubao_wait`
+- **进度通知**：`tools/call` 带上 `_meta.progressToken`，`doubao_ask` / `doubao_wait` / `doubao_choose`
   在等待期间每 2 秒推一条 `notifications/progress`（已等秒数 + 界面上的阶段文本）
 - `doubao_wait(conversation_id?, timeout?)` — 一个任务还在跑时，接着等它收尾（不发新消息）
 - `doubao_choose(choice)` — 它反问澄清、弹出选项面板时，选一个继续（支持多选和「第 3/4 题」问卷）
@@ -366,6 +366,14 @@ mtime 晚于本次任务开始时间（留 120 秒容差），否则会把面板
   正确返回"收到"，且 `conversation_id` 与请求一致（未串到其他会话）
 
 ## 变更记录
+
+**2026-12-03 · v1.12.1 补齐两处小口子**
+
+- `doubao_choose` 也接进度通知了：它选完选项要接着等结果，同样可能等几分钟，
+  现在跟 `doubao_ask` / `doubao_wait` 一样按 token 推进度。
+- `doubao_status` 多返回一个 `server_version`：外部 agent 一上来就能确认
+  对面跑的是哪一版，不用再靠猜。顺手也方便排「装了新版却连到旧进程」这类问题。
+- 版本号 1.12.0 → 1.12.1。
 
 **2026-12-03 · v1.12.0 长任务能报进度了**
 

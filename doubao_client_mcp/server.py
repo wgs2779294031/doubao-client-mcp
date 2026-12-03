@@ -43,7 +43,7 @@ for _stream in (sys.stdout, sys.stderr):
 from .cdp_client import (DoubaoCDP, CDPError, CancelledError, StillRunning,
                          NeedsChoice, DEFAULT_CDP_PORT, CLIENT_EXE)
 
-SERVER_VERSION = "1.12.0"
+SERVER_VERSION = "1.12.1"
 
 # 本服务真实支持的协议版本，从新到旧。握手时：客户端报的版本在表里就回它，
 # 不在表里就回我们的最高版本，由客户端决定要不要继续——不能把客户端的版本原样抄回去。
@@ -514,17 +514,26 @@ def tool_doubao_wait(conversation_id: str = "", timeout: int = 600) -> dict:
 
 def tool_doubao_choose(choice: str = "", timeout: int = 300,
                        choices=None) -> dict:
+    prog = _current_progress()
+
+    def on_progress(state):
+        if prog:
+            msg = (state or {}).get("timer") or (state or {}).get("phase") or ""
+            if not msg:
+                msg = "已等 %d 秒，豆包仍在处理" % int(time.time() - prog.started)
+            prog.update(message=msg)
     try:
         with DoubaoCDP() as db:
             if choices:
                 # 整套问卷一次答完：每项对应一次面板，多选写 "1,3"
-                res = db.answer_choices(choices, timeout=timeout)
+                res = db.answer_choices(choices, timeout=timeout,
+                                        on_progress=on_progress)
                 picked = "｜".join(f'{p["picked"]}({p["mode"]})'
                                    for p in res["picked"])
                 answer, arts = res["answer"], res["artifacts"]
             else:
                 p = db.pick_choice(choice)
-                r = db._wait_reply(timeout=timeout)
+                r = db._wait_reply(timeout=timeout, on_progress=on_progress)
                 picked = f'{p["picked"]}({p["mode"]})'
                 answer, arts = r["answer"], r["artifacts"]
             conv = db.current_conversation()
@@ -645,6 +654,7 @@ def tool_doubao_status() -> dict:
     st = DoubaoCDP().status()
     st["client_exe_exists"] = os.path.exists(CLIENT_EXE)
     st["usable"] = bool(st.get("cdp_alive") and st.get("has_input") and st.get("logged_in"))
+    st["server_version"] = SERVER_VERSION
     return st
 
 
