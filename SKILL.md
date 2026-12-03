@@ -132,6 +132,22 @@ md、代码等）。和 `ask_file` 的区别：这是**真的把文件发进对�
 也可以把整套答案塞进 `choices` 数组一次答完，答案不够时会把剩下的题原样交回来，不会瞎填。
 选项全都对不上时，`choice` 会被填进面板底部的「自定义描述」输入框直接提交。
 
+### doubao_messages
+
+```json
+{"conversation_id": "可选，不传就导当前会话", "limit": 30, "max_chars": 4000}
+```
+
+把会话历史导成文本：`messages` 里每条是 `{role, text, message_id, kind, from}`，
+按时间顺序，`role` 是 `user` 或 `assistant`。只读，不发消息。
+
+- `limit` 取最近多少条，默认 30，传 `0` 全量
+- `max_chars` 单条最多保留多少字，默认 4000，传 `0` 不截断
+- 返回里 `complete` 表示扫到没扫到底，`skipped` 是没有正文的过程块数量
+
+长会话是虚拟列表，会滚动扫描（70 条约 30 秒）；滚远被客户端卸载正文的老消息，
+会从页面数据里把原文取回来，不会缺。
+
 ### doubao_wait
 
 ```json
@@ -180,7 +196,7 @@ doubao_status()  →  usable: true
 | 依赖客户端运行 | 客户端关了就用不了 |
 | 需要 CDP 端口 | 客户端必须带 `--remote-debugging-port` 启动 |
 | 指定会话 | 传 `conversation_id` 可切过去再发；侧边栏没有的会话走 `Page.navigate` 兜底，失败会报超时 |
-| 不能读历史正文 | `doubao_conversations` 只给标题和 ID，导不出历史消息内容 |
+| 不能读历史正文 | `doubao_conversations` 只给标题和 ID；正文用 `doubao_messages` 导（能导出，长会话要滚动扫描，慢一点） |
 | 不新建会话 | 多次调用累积在同一串上下文里 |
 | 附件 | `files` 能真发附件；回复里的图片/卡片仍拿不到，只能靠工作模式回传落盘文件 |
 | 不能切模型/开关 | 模型可以挑（`model`），深度思考、联网开关跟随客户端当前设置 |

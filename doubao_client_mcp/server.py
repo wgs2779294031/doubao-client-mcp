@@ -43,7 +43,7 @@ for _stream in (sys.stdout, sys.stderr):
 from .cdp_client import (DoubaoCDP, CDPError, CancelledError, StillRunning,
                          NeedsChoice, DEFAULT_CDP_PORT, CLIENT_EXE)
 
-SERVER_VERSION = "1.9.0"
+SERVER_VERSION = "1.10.0"
 
 # 本服务真实支持的协议版本，从新到旧。握手时：客户端报的版本在表里就回它，
 # 不在表里就回我们的最高版本，由客户端决定要不要继续——不能把客户端的版本原样抄回去。
@@ -225,6 +225,32 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {}
+        }
+    },
+    {
+        "name": "doubao_messages",
+        "description": (
+            "导出会话的历史正文：用户问了什么、助手答了什么，按时间顺序返回。"
+            "只读，不发消息。默认取最近 30 条，传 conversation_id 可导别的会话。"
+            "长会话是虚拟列表，会滚动扫描把历史读全；滚远被客户端卸载正文的老消息，"
+            "从页面数据里取回原文。每条带 role（user/assistant）、text、message_id。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "conversation_id": {
+                    "type": "string",
+                    "description": "可选，要导出哪个会话；不传就导当前打开的"
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "取最近多少条，默认 30，传 0 表示全量导出"
+                },
+                "max_chars": {
+                    "type": "integer",
+                    "description": "单条正文最多保留多少字，默认 4000，0 表示不截断"
+                }
+            }
         }
     },
     {
@@ -504,6 +530,19 @@ def tool_doubao_conversation() -> dict:
         return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint()}
 
 
+def tool_doubao_messages(conversation_id: str = "", limit: int = 30,
+                         max_chars: int = 4000) -> dict:
+    try:
+        with DoubaoCDP() as db:
+            r = db.history(conversation_id=(conversation_id or None),
+                           limit=limit, max_chars=max_chars)
+        return {"ok": True, **r}
+    except CDPError as e:
+        return {"ok": False, "error": str(e), "hint": _hint()}
+    except Exception as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint()}
+
+
 def tool_doubao_ask_file(question: str, path: str, timeout: int = 600,
                          conversation_id: str = "", cancel=None) -> dict:
     if not os.path.exists(path):
@@ -574,6 +613,7 @@ def _hint() -> str:
 CDP_TOOLS = {
     "doubao_ask", "doubao_ask_file",
     "doubao_conversations", "doubao_conversation", "doubao_models",
+    "doubao_messages",
     "doubao_status", "doubao_launch",
 }
 
@@ -590,6 +630,9 @@ DISPATCH = {
     "doubao_conversations": lambda a, c=None: tool_doubao_conversations(
         int(a.get("limit", 20)), a.get("keyword", "")),
     "doubao_conversation": lambda a, c=None: tool_doubao_conversation(),
+    "doubao_messages": lambda a, c=None: tool_doubao_messages(
+        a.get("conversation_id", ""), int(a.get("limit", 30)),
+        int(a.get("max_chars", 4000))),
     "doubao_models": lambda a, c=None: tool_doubao_models(),
     "doubao_choose": lambda a, c=None: tool_doubao_choose(
         a.get("choice", ""), int(a.get("timeout", 300)),

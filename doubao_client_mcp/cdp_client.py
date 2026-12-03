@@ -71,6 +71,34 @@ def conv_id_from_url(url: str):
     return None if cid in _NON_CONV_SLUGS else cid
 
 
+def shape_history(msgs: list, limit: int = 30, max_chars: int = 4000) -> dict:
+    """把扫描到的原始消息整理成对外输出。
+
+    规则：
+      - 按滚动坐标（top）排时间顺序；
+      - 没正文的占位块直接丢掉（客户端会把滚远的老消息正文卸载）；
+      - limit>0 只留最近这么多条，0 表示全量；
+      - 单条超过 max_chars 截断并标记，max_chars=0 不截断。
+    抽成纯函数是为了能脱开客户端单测。
+    """
+    ordered = sorted(msgs, key=lambda m: m.get("top", 0))
+    with_text = [m for m in ordered if (m.get("text") or "").strip()]
+    picked = with_text[-limit:] if limit and limit > 0 else with_text
+    out = []
+    clipped = 0
+    for m in picked:
+        text = (m.get("text") or "").strip()
+        if max_chars and len(text) > max_chars:
+            text = text[:max_chars] + "…（已截断）"
+            clipped += 1
+        out.append({"role": m.get("role", "assistant"), "text": text,
+                    "message_id": m.get("id", ""),
+                    "kind": m.get("kind", "text"),
+                    "from": m.get("from", "dom")})
+    return {"scanned": len(ordered), "with_text": len(with_text),
+            "clipped": clipped, "messages": out}
+
+
 class CDPError(RuntimeError):
     pass
 
@@ -403,6 +431,163 @@ class DoubaoCDP:
         raise CDPError(
             f"打开会话超时：{cid}。可能该会话已删除、不属于当前账号，"
             f"或客户端未登录。可用 doubao_conversations 确认可用 ID。")
+
+    # ---------- 历史正文 ----------
+
+    # 消息列表是虚拟列表（class 带 v_list_scroller），一屏只挂几屏 DOM，
+    # 所以要滚动着扫过去才拿得全。每条消息都有稳定的 data-message-id。
+    #
+    # 但更狠的问题：滚远之后，助手消息的正文会被客户端卸载，DOM 里只剩几十像素的占位块，
+    # 怎么滚回来都不补渲染。好在 React 的 props 里还留着完整消息对象
+    # （props.children[0].props.children.props.message，message_id 能对上），
+    # 里面的 tts_content 就是全文。所以：DOM 有字就用 DOM，没有或更短就用 tts_content。
+    _MSG_COLLECT_JS = r"""
+    (() => {
+      const sc = document.querySelector('[class*="v_list_scroller"]');
+      if (!sc) return '';
+      const sr = sc.getBoundingClientRect();
+
+      const fiberText = (el, mid) => {
+        const key = Object.keys(el).find(x => x.startsWith('__reactFiber$'));
+        if (!key) return '';
+        const seen = [];
+        let best = '';
+        const walk = (o, d) => {
+          if (!o || typeof o !== 'object' || d > 6 || seen.indexOf(o) >= 0) return;
+          seen.push(o);
+          if (o.message_id && String(o.message_id) === mid) {
+            const t = (typeof o.tts_content === 'string' && o.tts_content)
+              || (typeof o.content === 'string' ? o.content : '');
+            if (t && t.length > best.length) best = t;
+          }
+          const keys = Object.keys(o);
+          for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            if (k === 'return' || k === '_owner' || k === 'stateNode') continue;
+            let v; try { v = o[k]; } catch (e) { continue; }
+            if (v && typeof v === 'object') walk(v, d + 1);
+          }
+        };
+        const f = el[key];
+        try { walk(f.memoizedProps, 0); } catch (e) {}
+        try { if (f.return) walk(f.return.memoizedProps, 0); } catch (e) {}
+        return best;
+      };
+
+      const out = [];
+      document.querySelectorAll('[data-testid="message_content"]').forEach(e => {
+        const id = e.getAttribute('data-message-id') || '';
+        if (!id) return;
+        const bubble = e.querySelector('[data-testid="message_text_content"]');
+        const dom = bubble ? (bubble.innerText || bubble.textContent || '') : '';
+        const fib = fiberText(e, id);
+        const text = fib.length > dom.length ? fib : dom;
+        const r = e.getBoundingClientRect();
+        out.push({
+          id: id,
+          role: (e.closest('.justify-end') ? 'user' : 'assistant'),
+          top: Math.round(r.top - sr.top + sc.scrollTop),
+          text: text,
+          kind: text ? 'text' : 'other',
+          from: fib.length > dom.length ? 'fiber' : (dom ? 'dom' : 'none')
+        });
+      });
+      return JSON.stringify({
+        sh: sc.scrollHeight, ch: sc.clientHeight,
+        st: Math.round(sc.scrollTop), items: out
+      });
+    })()
+    """
+
+    def history(self, conversation_id: str = None, limit: int = 30,
+                max_chars: int = 4000, settle: float = 0.28) -> dict:
+        """导出会话历史正文：用户问了什么、助手答了什么，按时间顺序。
+
+        工作模式的助手消息在 DOM 里可能是折叠态（opacity 0 / height 0），
+        但文字还在，所以取 innerText，空了再退 textContent。
+        虚拟列表只挂可视区，这里从上往下逐屏扫，按 data-message-id 去重，
+        再用滚动坐标排序，扫完把滚动条放回底部，不改变你看的位置。
+        """
+        if not self.ws:
+            self.connect()
+        if conversation_id:
+            self.open_conversation(conversation_id)
+        conv = self.current_conversation()
+
+        scroller = "document.querySelector('[class*=\"v_list_scroller\"]')"
+        # 只取最近 N 条时，从底部往上翻就够，别把整段历史都扫一遍
+        want_all = not limit or limit <= 0
+        if want_all:
+            self.ev(f"(() => {{ const sc = {scroller}; if (sc) sc.scrollTop = 0; return 'ok'; }})()",
+                    timeout=6000)
+            time.sleep(max(settle, 0.6))
+
+        seen = {}
+        steps = 0
+        for steps in range(600):
+            raw = self.ev(self._MSG_COLLECT_JS, timeout=8000)
+            if not raw:
+                # 短会话没有虚拟列表，直接抓一次
+                raw2 = self.ev("""(() => {
+                  const out = [];
+                  document.querySelectorAll('[data-testid="message_content"]').forEach(e => {
+                    const id = e.getAttribute('data-message-id') || '';
+                    if (!id) return;
+                    const b = e.querySelector('[data-testid="message_text_content"]');
+                    out.push({id: id,
+                              role: (e.closest('.justify-end') ? 'user' : 'assistant'),
+                              top: out.length,
+                              text: b ? (b.innerText || b.textContent || '') : '',
+                              kind: b ? 'text' : 'other'});
+                  });
+                  return JSON.stringify({sh: 0, ch: 0, st: 0, items: out});
+                })()""", timeout=8000)
+                raw = raw2
+                if not raw:
+                    break
+            d = json.loads(raw)
+            for it in d.get("items", []):
+                old = seen.get(it["id"])
+                # 同一 id 出现多次时留文字更全的那份（流式/折叠会变）
+                if old is None or len(it.get("text") or "") > len(old.get("text") or ""):
+                    seen[it["id"]] = it
+            if not d.get("sh"):
+                break
+            if want_all:
+                done = d["st"] + d["ch"] >= d["sh"] - 3
+            else:
+                # 多留 3 条余量，防止边界那两条重复/被裁；
+                # 只数真正有文字的，占位块不算
+                with_text = sum(1 for m in seen.values() if (m.get("text") or "").strip())
+                done = with_text >= limit + 3 or d["st"] <= 3
+            if done:
+                break
+            step = -0.85 if not want_all else 0.85
+            self.ev(f"""(() => {{
+              const sc = {scroller};
+              if (sc) sc.scrollBy(0, Math.round(sc.clientHeight * {step}));
+              return 'ok';
+            }})()""", timeout=6000)
+            time.sleep(settle)
+
+        # 滚动条放回底部，别把用户晾在中间
+        self.ev(f"""(() => {{
+          const sc = {scroller};
+          if (sc) sc.scrollTop = sc.scrollHeight;
+          return 'ok';
+        }})()""", timeout=6000)
+
+        shaped = shape_history(list(seen.values()), limit=limit, max_chars=max_chars)
+        return {"conversation_id": conv.get("conversation_id"),
+                "title": conv.get("title"),
+                "complete": want_all,
+                "scanned": shaped["scanned"],
+                "with_text": shaped["with_text"],
+                "skipped": shaped["scanned"] - shaped["with_text"],
+                "returned": len(shaped["messages"]),
+                "scroll_steps": steps + 1,
+                "clipped": shaped["clipped"],
+                "messages": shaped["messages"]}
 
     # ---------- 模式（对话 / 工作） ----------
 
