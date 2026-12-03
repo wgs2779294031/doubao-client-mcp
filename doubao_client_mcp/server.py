@@ -41,9 +41,10 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 from .cdp_client import (DoubaoCDP, CDPError, CancelledError, StillRunning,
-                         NeedsChoice, DEFAULT_CDP_PORT, CLIENT_EXE)
+                         NeedsChoice, DEFAULT_CDP_PORT, CLIENT_EXE,
+                         cloud_workdir)
 
-SERVER_VERSION = "1.12.1"
+SERVER_VERSION = "1.13.0"
 
 # 本服务真实支持的协议版本，从新到旧。握手时：客户端报的版本在表里就回它，
 # 不在表里就回我们的最高版本，由客户端决定要不要继续——不能把客户端的版本原样抄回去。
@@ -429,8 +430,14 @@ def tool_doubao_ask(question: str, timeout: int = 300,
                     except Exception:
                         pass
         dirs = {os.path.dirname(a["path"]) for a in arts}
+        env_text = (env_now or {}).get("env") if isinstance(env_now, dict) else (env_now or "")
+        cloud = "云电脑" in (env_text or "")
+        cwd = cloud_workdir(conv.get("conversation_id") or "") if cloud else ""
         note = None
-        if not ans and arts:
+        if cloud and not arts:
+            note = ("云电脑环境：本工具只回传本地文件，云端产物在 %s"
+                    "（用会话里的终端/文件面板取）" % (cwd or "云端工作目录"))
+        elif not ans and arts:
             note = "工作模式这轮没有聊天正文，结果就在 artifacts 里"
         elif not ans and not arts:
             note = "没取到正文，也没发现新文件；可以 doubao_wait 再看一眼"
@@ -449,6 +456,7 @@ def tool_doubao_ask(question: str, timeout: int = 300,
             "conversation_title": conv.get("title"),
             "artifacts": arts,
             "artifact_dir": dirs.pop() if len(dirs) == 1 else None,
+            "cloud_workdir": cwd or None,
         }
     except CancelledError:
         raise

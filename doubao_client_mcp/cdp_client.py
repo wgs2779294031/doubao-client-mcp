@@ -71,6 +71,16 @@ def conv_id_from_url(url: str):
     return None if cid in _NON_CONV_SLUGS else cid
 
 
+def cloud_workdir(conversation_id: str) -> str:
+    """云电脑里这个会话的工作目录（实测 pwd 就是这个规律）。
+
+    本地是 C:\\Users\\<用户>\\Doubao\\chats\\<日期>\\new-chat[-N]，
+    云端是 /home/user/Doubao/chats/<会话ID>，没有日期层。
+    """
+    cid = (conversation_id or "").strip()
+    return f"/home/user/Doubao/chats/{cid}" if cid else ""
+
+
 def pick_library_items(items, keyword: str = "", limit: int = 30) -> dict:
     """把卡片原始数据整理成对外输出：按分类+名字排序、关键词过滤、截断。
 
