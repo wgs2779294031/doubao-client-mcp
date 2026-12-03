@@ -148,6 +148,21 @@ md、代码等）。和 `ask_file` 的区别：这是**真的把文件发进对�
 长会话是虚拟列表，会滚动扫描（70 条约 30 秒）；滚远被客户端卸载正文的老消息，
 会从页面数据里把原文取回来，不会缺。
 
+### doubao_library
+
+```json
+{"kind": "workbench | skill | plugin | partner", "limit": 30, "keyword": "可选", "restore": true}
+```
+
+读客户端功能页的清单：工作台、技能商店、插件、工作伙伴。
+`items` 每条是 `{name, category, desc, extra}`，`extra` 里是「已使用 X 万次 / 安装 / 连接」这类元信息。
+
+- `kind` 默认 `workbench`
+- `limit` 默认 30，传 `0` 全量；`keyword` 在名字+简介+分类里匹配
+- `restore` 默认 `true`，读完自动切回原页面
+
+实测条数：工作台 22、技能 97、插件 66；`partner` 当前账号下页面本身是空的。
+
 ### doubao_wait
 
 ```json

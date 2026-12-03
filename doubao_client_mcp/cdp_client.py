@@ -71,6 +71,27 @@ def conv_id_from_url(url: str):
     return None if cid in _NON_CONV_SLUGS else cid
 
 
+def pick_library_items(items, keyword: str = "", limit: int = 30) -> dict:
+    """把卡片原始数据整理成对外输出：按分类+名字排序、关键词过滤、截断。
+
+    抽成纯函数是为了能脱开客户端单测。
+    """
+    rows = sorted(items, key=lambda x: (x.get("cat") or "", x.get("name") or ""))
+    if keyword:
+        kw = keyword.lower()
+        rows = [x for x in rows
+                if kw in ((x.get("name") or "")
+                          + " " + " ".join(x.get("lines") or [])
+                          + " " + (x.get("cat") or "")).lower()]
+    total = len(rows)
+    if limit and limit > 0:
+        rows = rows[:limit]
+    out = [{"name": x.get("name", ""), "category": x.get("cat", ""),
+            "desc": ((x.get("lines") or [""])[0] if x.get("lines") else ""),
+            "extra": (x.get("lines") or [])[1:]} for x in rows]
+    return {"total": total, "items": out}
+
+
 def shape_history(msgs: list, limit: int = 30, max_chars: int = 4000) -> dict:
     """把扫描到的原始消息整理成对外输出。
 
@@ -588,6 +609,148 @@ class DoubaoCDP:
                 "scroll_steps": steps + 1,
                 "clipped": shaped["clipped"],
                 "messages": shaped["messages"]}
+
+    # ---------- 工作台 / 技能 / 插件 ----------
+
+    # 这几个是客户端自己的功能页，路由固定，卡片结构也接近：
+    # 工作台是 article.card-*，技能/插件是 div[class*=storeCard]。
+    # 卡片 innerText 的第一行是名字，后面是简介和「已使用 X 万次」这类元信息，
+    # 所属分类取最近一个 section 的第一行。
+    _LIB_ROUTES = {
+        "workbench": "workbench",
+        "skill": "skills",
+        "plugin": "skills",
+        "partner": "skills",
+    }
+    _LIB_TABS = {"skill": "技能", "plugin": "插件", "partner": "工作伙伴"}
+
+    _CARDS_JS = r"""
+    (() => {
+      const out = [];
+      document.querySelectorAll('article, [class*="storeCard"], [class*="card-"]').forEach(c => {
+        const r = c.getBoundingClientRect();
+        if (r.width < 120 || r.height < 60) return;
+        const txt = (c.innerText || '').trim();
+        if (!txt) return;
+        const lines = txt.split('\n').map(s => s.trim()).filter(Boolean);
+        if (!lines.length) return;
+        const sec = c.closest('section');
+        out.push({
+          name: lines[0],
+          lines: lines.slice(1, 4),
+          cat: sec ? ((sec.innerText || '').trim().split('\n')[0] || '') : '',
+          key: txt.slice(0, 60)
+        });
+      });
+      return JSON.stringify(out);
+    })()
+    """
+
+    _SCROLL_STEP_JS = r"""
+    (() => {
+      const cands = [...document.querySelectorAll('*')].filter(e => {
+        const s = getComputedStyle(e);
+        return (s.overflowY === 'auto' || s.overflowY === 'scroll')
+          && e.scrollHeight > e.clientHeight + 80
+          && e.getBoundingClientRect().height > 300;
+      });
+      if (!cands.length) return 'none';
+      const e = cands.sort((a, b) => b.scrollHeight - a.scrollHeight)[0];
+      if (e.scrollTop <= 0) return 'top';
+      const before = e.scrollTop;
+      e.scrollBy(0, -Math.round(e.clientHeight * 0.8));
+      return e.scrollTop < before ? 'moved' : 'bottom';
+    })()
+    """
+
+    def _click_tab(self, label: str) -> bool:
+        """点功能页顶部的标签（插件 / 技能 / 工作伙伴）"""
+        pos = self.ev("""((label) => {
+          const bs = [...document.querySelectorAll('button')]
+            .filter(b => ((b.innerText || '').trim()) === label);
+          const b = bs.sort((a, b) => a.getBoundingClientRect().x
+                                    - b.getBoundingClientRect().x)[0];
+          if (!b) return '';
+          const r = b.getBoundingClientRect();
+          return JSON.stringify({x: Math.round(r.x + r.width / 2),
+                                 y: Math.round(r.y + r.height / 2)});
+        })(""" + json.dumps(label, ensure_ascii=False) + ")", timeout=6000)
+        if not pos:
+            return False
+        p = json.loads(pos)
+        self._click_at(p["x"], p["y"])
+        time.sleep(2.0)
+        return True
+
+    def library(self, kind: str = "workbench", limit: int = 30,
+                keyword: str = "", restore: bool = True) -> dict:
+        """读客户端的「工作台 / 技能 / 插件 / 工作伙伴」列表。
+
+        这些页都是懒加载 + 滚动加载，所以先滚到底把卡片攒齐，再滚回顶部；
+        restore=True 时最后切回调用前的页面（通常是你在看的会话）。
+        """
+        kind = (kind or "workbench").lower()
+        route = self._LIB_ROUTES.get(kind)
+        if not route:
+            raise CDPError(f"未知类型：{kind}（可用 workbench / skill / plugin / partner）")
+        if not self.ws:
+            self.connect()
+
+        before = self.ev("location.href", timeout=6000)
+        try:
+            self._call("Page.navigate", {
+                "url": f"chrome://doubao-chat/chat/{route}"}, timeout=8000)
+            time.sleep(2.5)
+            if kind in self._LIB_TABS:
+                self._click_tab(self._LIB_TABS[kind])
+
+            seen = {}
+            steps = 0
+            # 先到顶，再一屏一屏往下滚
+            self.ev("""(() => {
+              const cands = [...document.querySelectorAll('*')].filter(e => {
+                const s = getComputedStyle(e);
+                return (s.overflowY === 'auto' || s.overflowY === 'scroll')
+                  && e.scrollHeight > e.clientHeight + 80
+                  && e.getBoundingClientRect().height > 300;
+              });
+              if (cands.length) cands.sort((a, b) => b.scrollHeight - a.scrollHeight)[0].scrollTop = 0;
+              return 'ok';
+            })()""", timeout=6000)
+            time.sleep(0.6)
+
+            for steps in range(40):
+                for it in json.loads(self.ev(self._CARDS_JS, timeout=10000)):
+                    seen[it["key"]] = it
+                moved = self.ev("""(() => {
+                  const cands = [...document.querySelectorAll('*')].filter(e => {
+                    const s = getComputedStyle(e);
+                    return (s.overflowY === 'auto' || s.overflowY === 'scroll')
+                      && e.scrollHeight > e.clientHeight + 80
+                      && e.getBoundingClientRect().height > 300;
+                  });
+                  if (!cands.length) return 'none';
+                  const e = cands.sort((a, b) => b.scrollHeight - a.scrollHeight)[0];
+                  const before = e.scrollTop;
+                  e.scrollBy(0, Math.round(e.clientHeight * 0.8));
+                  return e.scrollTop > before ? 'moved' : 'bottom';
+                })()""", timeout=8000)
+                if moved != "moved":
+                    break
+                time.sleep(0.35)
+
+            items = pick_library_items(seen.values(), keyword=keyword, limit=limit)
+            return {"kind": kind, "total": items["total"],
+                    "returned": len(items["items"]),
+                    "scroll_steps": steps + 1,
+                    "items": items["items"]}
+        finally:
+            if restore and before:
+                try:
+                    self._call("Page.navigate", {"url": before}, timeout=8000)
+                    time.sleep(1.5)
+                except Exception:
+                    pass
 
     # ---------- 模式（对话 / 工作） ----------
 

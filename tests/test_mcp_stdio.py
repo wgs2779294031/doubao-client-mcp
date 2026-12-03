@@ -22,6 +22,7 @@ EXPECTED_TOOLS = {
     "doubao_conversations",
     "doubao_conversation",
     "doubao_messages",
+    "doubao_library",
     "doubao_models",
     "doubao_choose",
     "doubao_wait",

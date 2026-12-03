@@ -43,7 +43,7 @@ for _stream in (sys.stdout, sys.stderr):
 from .cdp_client import (DoubaoCDP, CDPError, CancelledError, StillRunning,
                          NeedsChoice, DEFAULT_CDP_PORT, CLIENT_EXE)
 
-SERVER_VERSION = "1.10.0"
+SERVER_VERSION = "1.11.0"
 
 # 本服务真实支持的协议版本，从新到旧。握手时：客户端报的版本在表里就回它，
 # 不在表里就回我们的最高版本，由客户端决定要不要继续——不能把客户端的版本原样抄回去。
@@ -249,6 +249,39 @@ TOOLS = [
                 "max_chars": {
                     "type": "integer",
                     "description": "单条正文最多保留多少字，默认 4000，0 表示不截断"
+                }
+            }
+        }
+    },
+    {
+        "name": "doubao_library",
+        "description": (
+            "读豆包客户端的功能页清单：工作台（workbench）/ 技能（skill）/ 插件（plugin）/ 工作伙伴（partner）。"
+            "返回名字、所属分类、简介和「已使用 X 万次」这类元信息。只读，不发消息，读完自动切回原页面。"
+            "列表是懒加载 + 滚动加载的，会滚动扫全再返回。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {
+                    "type": "string",
+                    "enum": ["workbench", "skill", "plugin", "partner"],
+                    "description": "要看哪一类，默认 workbench",
+                    "default": "workbench"
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "最多返回多少条，默认 30，传 0 返回全部",
+                    "default": 30
+                },
+                "keyword": {
+                    "type": "string",
+                    "description": "可选，按名字/简介/分类关键词过滤"
+                },
+                "restore": {
+                    "type": "boolean",
+                    "description": "读完是否切回原页面，默认 true",
+                    "default": True
                 }
             }
         }
@@ -543,6 +576,19 @@ def tool_doubao_messages(conversation_id: str = "", limit: int = 30,
         return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint()}
 
 
+def tool_doubao_library(kind: str = "workbench", limit: int = 30,
+                        keyword: str = "", restore: bool = True) -> dict:
+    try:
+        with DoubaoCDP() as db:
+            r = db.library(kind=kind, limit=limit, keyword=keyword,
+                           restore=restore)
+        return {"ok": True, **r}
+    except CDPError as e:
+        return {"ok": False, "error": str(e), "hint": _hint()}
+    except Exception as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint()}
+
+
 def tool_doubao_ask_file(question: str, path: str, timeout: int = 600,
                          conversation_id: str = "", cancel=None) -> dict:
     if not os.path.exists(path):
@@ -614,6 +660,7 @@ CDP_TOOLS = {
     "doubao_ask", "doubao_ask_file",
     "doubao_conversations", "doubao_conversation", "doubao_models",
     "doubao_messages",
+    "doubao_library",
     "doubao_status", "doubao_launch",
 }
 
@@ -633,6 +680,9 @@ DISPATCH = {
     "doubao_messages": lambda a, c=None: tool_doubao_messages(
         a.get("conversation_id", ""), int(a.get("limit", 30)),
         int(a.get("max_chars", 4000))),
+    "doubao_library": lambda a, c=None: tool_doubao_library(
+        a.get("kind", "workbench"), int(a.get("limit", 30)),
+        a.get("keyword", ""), bool(a.get("restore", True))),
     "doubao_models": lambda a, c=None: tool_doubao_models(),
     "doubao_choose": lambda a, c=None: tool_doubao_choose(
         a.get("choice", ""), int(a.get("timeout", 300)),
