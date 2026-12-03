@@ -43,7 +43,7 @@ for _stream in (sys.stdout, sys.stderr):
 from .cdp_client import (DoubaoCDP, CDPError, CancelledError, StillRunning,
                          NeedsChoice, DEFAULT_CDP_PORT, CLIENT_EXE)
 
-SERVER_VERSION = "1.11.0"
+SERVER_VERSION = "1.12.0"
 
 # 本服务真实支持的协议版本，从新到旧。握手时：客户端报的版本在表里就回它，
 # 不在表里就回我们的最高版本，由客户端决定要不要继续——不能把客户端的版本原样抄回去。
@@ -385,6 +385,14 @@ def tool_doubao_ask(question: str, timeout: int = 300,
                     mode: str = "work", model: str = "", files=None,
                     env: str = "", permission: str = "", project: str = "",
                     restore: bool = False) -> dict:
+    prog = _current_progress()
+
+    def on_progress(state):
+        if prog:
+            msg = (state or {}).get("timer") or (state or {}).get("phase") or ""
+            if not msg:
+                msg = "已等 %d 秒，豆包仍在处理" % int(time.time() - prog.started)
+            prog.update(message=msg)
     try:
         with DoubaoCDP() as db:
             prev = ""
@@ -393,6 +401,9 @@ def tool_doubao_ask(question: str, timeout: int = 300,
                     prev = (db.current_conversation() or {}).get("conversation_id") or ""
                 except Exception:
                     prev = ""
+            # 先把「我收到了」发出去，别让调用方干等 2 分钟一点动静都没有
+            if prog:
+                prog.update(0, "已收到，正在往豆包输入框里发")
             try:
                 ans = db.ask(question, timeout=timeout,
                              conversation_id=(conversation_id or None),
@@ -402,7 +413,8 @@ def tool_doubao_ask(question: str, timeout: int = 300,
                              files=files or None,
                              env=(env or None),
                              permission=(permission or None),
-                             project=(project or None))
+                             project=(project or None),
+                             on_progress=on_progress)
                 conv = db.current_conversation()
                 arts = getattr(db, "last_artifacts", []) or []
                 atts = getattr(db, "last_attachments", None)
@@ -478,10 +490,19 @@ def tool_doubao_ask(question: str, timeout: int = 300,
 
 
 def tool_doubao_wait(conversation_id: str = "", timeout: int = 600) -> dict:
+    prog = _current_progress()
+
+    def on_progress(state):
+        if prog:
+            msg = (state or {}).get("timer") or (state or {}).get("phase") or ""
+            if not msg:
+                msg = "已等 %d 秒，豆包仍在处理" % int(time.time() - prog.started)
+            prog.update(message=msg)
     try:
         with DoubaoCDP() as db:
             res = db.wait_for_answer(
-                conversation_id=(conversation_id or None), timeout=timeout)
+                conversation_id=(conversation_id or None), timeout=timeout,
+                on_progress=on_progress)
         return {"ok": True, **res}
     except CancelledError:
         raise
@@ -698,6 +719,10 @@ DISPATCH = {
 
 # 多个工作线程会同时写 stdout，必须加锁，否则两行 JSON 会交错成废数据
 _WRITE_LOCK = threading.Lock()
+
+# 进度通知的默认节流间隔（秒）。客户端没给 progressToken 时完全不发。
+PROGRESS_MIN_INTERVAL = 2.0
+
 # 豆包窗口级互斥：同一时刻只允许一个工具真的去操作界面
 _CDP_LOCK = threading.Lock()
 # 已取消的请求 id 集合
@@ -743,6 +768,53 @@ def _log(text: str):
         sys.stderr.flush()
 
 
+class Progress:
+    """按 _meta.progressToken 往客户端推 notifications/progress。
+
+    MCP 里 progress 是「可选、尽力而为」：客户端没给 token 就一条都不发；
+    给了就按客户端的节奏推。这里再加一层节流（默认 2 秒一条），
+    否则 ask 每轮轮询都发一条，stdio 会被刷满。
+    """
+
+    def __init__(self, token, total: int = None, min_interval: float = None):
+        self.token = token
+        self.total = total
+        self.min_interval = (PROGRESS_MIN_INTERVAL if min_interval is None
+                             else min_interval)
+        self._last = 0.0
+        self.started = time.time()
+
+    def update(self, seconds=None, message: str = "") -> bool:
+        """发一条进度；返回是否真的发了（没 token / 被节流都返回 False）"""
+        if self.token is None:
+            return False
+        now = time.time()
+        if now - self._last < self.min_interval:
+            return False
+        self._last = now
+        secs = int(seconds if seconds is not None else now - self.started)
+        params = {"progressToken": self.token, "progress": secs}
+        if self.total:
+            params["total"] = self.total
+        if message:
+            params["message"] = message
+        _send({"jsonrpc": "2.0", "method": "notifications/progress",
+               "params": params})
+        return True
+
+
+# 每个工作线程各自持一份进度上报器，工具函数通过 _current_progress() 拿
+_PROGRESS_LOCAL = threading.local()
+
+
+def _current_progress():
+    return getattr(_PROGRESS_LOCAL, "reporter", None)
+
+
+def _set_progress(reporter):
+    _PROGRESS_LOCAL.reporter = reporter
+
+
 def _handle_tool_call(mid, params):
     """在工作线程里跑。协议层不阻塞，界面层由 _CDP_LOCK 串行。"""
     name = params.get("name")
@@ -754,6 +826,13 @@ def _handle_tool_call(mid, params):
         return
     _log(f"call {name} #{mid} {json.dumps(args, ensure_ascii=False)[:200]}")
     cancel = lambda: _is_cancelled(mid)
+
+    # 客户端在 params._meta 里塞了 progressToken，就按节流实时报进度
+    meta = params.get("_meta") or {}
+    timeout = args.get("timeout")
+    reporter = Progress(meta.get("progressToken"),
+                        total=int(timeout) if isinstance(timeout, (int, float)) else None)
+    _set_progress(reporter)
     try:
         if cancel():
             _reply(mid, error={"code": -32800, "message": "请求已取消"})
@@ -788,6 +867,7 @@ def _handle_tool_call(mid, params):
                      "isError": True})
     finally:
         _clear_cancelled(mid)
+        _set_progress(None)
 
 
 def serve():

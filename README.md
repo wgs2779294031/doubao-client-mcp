@@ -15,6 +15,8 @@
   `env` / `permission` / `project` 决定这条任务跑在哪、有什么权限、归到哪个项目；
   传 `conversation_id` 就在指定会话里继续（类型跟随该会话）
 - **产物回传**：工作模式跑完会把落盘文件（路径/大小/时间）一起返回，`artifact_dir` 给目录
+- **进度通知**：`tools/call` 带上 `_meta.progressToken`，`doubao_ask` / `doubao_wait`
+  在等待期间每 2 秒推一条 `notifications/progress`（已等秒数 + 界面上的阶段文本）
 - `doubao_wait(conversation_id?, timeout?)` — 一个任务还在跑时，接着等它收尾（不发新消息）
 - `doubao_choose(choice)` — 它反问澄清、弹出选项面板时，选一个继续（支持多选和「第 3/4 题」问卷）
 - `doubao_models()` — 列客户端模型菜单里的可选模型（实测 17 个，含价格倍率）
@@ -364,6 +366,28 @@ mtime 晚于本次任务开始时间（留 120 秒容差），否则会把面板
   正确返回"收到"，且 `conversation_id` 与请求一致（未串到其他会话）
 
 ## 变更记录
+
+**2026-12-03 · v1.12.0 长任务能报进度了**
+
+- 支持 MCP 的 `notifications/progress`：客户端在 `tools/call` 的
+  `params._meta.progressToken` 里给个 token，`doubao_ask` / `doubao_wait`
+  在轮询里就会往 stdio 推进度（`progress` = 已等秒数，`total` = 该次 `timeout` 秒，
+  同一请求内量纲一致）。
+- 默认 2 秒一条（模块常量 `PROGRESS_MIN_INTERVAL`），既不会刷屏，
+  也不至于让调用方等几十秒毫无反馈。没给 token 时一条都不发——不往 stdio 里灌无主通知。
+- `doubao_ask` 进门先发一条「已收到，正在往豆包输入框里发」，
+  之后每条带界面上读到的计时器/阶段文本，读不到就写「已等 N 秒」。
+- 实现上加了个按线程保存的上报器（每个 `tools/call` 在自己的工作线程里，
+  天然隔离），工具的轮询循环只管调 `on_progress(state)`，发不发、发多勤由上报器决定。
+- 实测：真客户端问一句「只回复两个字：进度」，收到 4 条通知
+  （progress 11/13/15/17，total 90，message「已等 N 秒，豆包仍在处理」），最后正文正常返回。
+- 新增协议测试两条：带 token 时至少收到 2 条且 token 对得上、message 非空；
+  不带 token 时通知条数不增加。
+- 关于 MCP 原生 Tasks：2026-07-28 版已把它迁成官方扩展
+  （`tasks/get` / `tasks/update` / `tasks/cancel` + `notifications/tasks`，
+  结果带 `resultType:"task"`，`tasks/list` 被移除），实现成本高、客户端兼容性未知，
+  这一版先不做，等真有客户端用了再说。
+- 版本号 1.11.0 → 1.12.0。
 
 **2026-12-03 · v1.11.0 工作台/技能/插件清单能读了**
 

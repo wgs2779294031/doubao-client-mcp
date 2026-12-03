@@ -1531,7 +1531,7 @@ class DoubaoCDP:
                                "conversation_id", ""))
 
     def _wait_reply(self, timeout: int = 300, cancel_check=None,
-                    start: float = None) -> dict:
+                    start: float = None, on_progress=None) -> dict:
         """等一轮输出结束，返回 {answer, artifacts}。给「选完选项之后」用。"""
         if not self.ws:
             self.connect()
@@ -1556,6 +1556,11 @@ class DoubaoCDP:
                                   step=again.get("step", ""))
             state = self.task_state()
             quiet = 0 if state.get("working") else quiet + 1
+            if on_progress:
+                try:
+                    on_progress(state)
+                except Exception:
+                    pass
             nodes = self._nodes()
             if len(nodes) >= 2:
                 text = self._extract_reply(
@@ -1810,7 +1815,7 @@ class DoubaoCDP:
         return ans
 
     def wait_for_answer(self, conversation_id: str = None, timeout: int = 600,
-                        poll: int = 2) -> dict:
+                        poll: int = 2, on_progress=None) -> dict:
         """等会话里正在跑的任务结束，返回结果（不发送任何新消息）。
 
         工作模式跑长任务时聊天区可能一直没有正文，所以完成判据是
@@ -1840,6 +1845,11 @@ class DoubaoCDP:
             time.sleep(poll)
             state = self.task_state()
             quiet = 0 if state.get("working") else quiet + 1
+            if on_progress:
+                try:
+                    on_progress(state)
+                except Exception:
+                    pass
             text = latest_answer()
             if quiet >= 3 and text:
                 arts = self.collect_artifacts(since_ts=start, baseline=baseline)
@@ -2022,7 +2032,8 @@ class DoubaoCDP:
             wait_settle: int = 6, conversation_id: str = None,
             cancel_check=None, mode: str = None,
             model: str = None, files=None,
-            env: str = None, permission: str = None, project: str = None) -> str:
+            env: str = None, permission: str = None, project: str = None,
+            on_progress=None) -> str:
         """
         发一条消息并等待回复
 
@@ -2155,6 +2166,13 @@ class DoubaoCDP:
             # 只在右边写文件、中间刷步骤标签。所以要单独看「还在跑吗」。
             state = self.task_state()
             quiet_rounds = 0 if state.get("working") else quiet_rounds + 1
+
+            # 把现场进度交出去（服务端会转成 notifications/progress）
+            if on_progress:
+                try:
+                    on_progress(state)
+                except Exception:
+                    pass
 
             if not text:
                 # 没有正文但任务已经静下来、而且确实写了文件 → 这就是做完了

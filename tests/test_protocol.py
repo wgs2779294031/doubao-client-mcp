@@ -74,12 +74,42 @@ def slow_tool(_args, cancel=None):
     return {"ok": True, "answer": "跑完了"}
 
 
+def progress_tool(_args, cancel=None):
+    """假的长任务：跑的过程中按进度上报器发 notification"""
+    rep = srv._current_progress()
+    for i in range(4):
+        if rep:
+            rep.update(seconds=i, message=f"第 {i} 步")
+        time.sleep(0.25)
+    return {"ok": True, "answer": "进度发完了"}
+
+
+def progress_notifs(cap, token=None):
+    """取出 notifications/progress，可按 progressToken 过滤"""
+    out = []
+    for line in cap.lines():
+        try:
+            msg = json.loads(line)
+        except Exception:
+            continue
+        if msg.get("method") != "notifications/progress":
+            continue
+        p = msg.get("params") or {}
+        if token is None or p.get("progressToken") == token:
+            out.append(p)
+    return out
+
+
 def main() -> int:
     failures = []
 
     # 注入假工具，并让它走和真工具一样的串行路径
     srv.DISPATCH["fake_slow"] = slow_tool
     srv.CDP_TOOLS.add("fake_slow")
+    srv.DISPATCH["fake_progress"] = progress_tool
+    srv.CDP_TOOLS.add("fake_progress")
+    # 测试里把节流压短，不然 1 秒的假任务一条进度都发不出来
+    srv.PROGRESS_MIN_INTERVAL = 0.2
 
     cap = Capture()
     real_in, real_out, real_err = sys.stdin, sys.stdout, sys.stderr
@@ -151,6 +181,32 @@ def main() -> int:
         m = latest(cap, 5, timeout=2.0)
         if not m or m.get("result") != {}:
             failures.append("ping 兼容分支失效")
+
+        # 6) 带 progressToken 的长任务要边跑边推进度
+        send(json.dumps({"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                         "params": {"name": "fake_progress", "arguments": {},
+                                    "_meta": {"progressToken": "tk-1"}}},
+                        ensure_ascii=False) + "\n")
+        m = latest(cap, 6, timeout=6)
+        if not m or "result" not in m:
+            failures.append("带 progressToken 的调用没有正常返回")
+        notes = progress_notifs(cap, "tk-1")
+        if len(notes) < 2:
+            failures.append(f"进度通知太少：{len(notes)} 条（至少 2 条）")
+        else:
+            if not all("progress" in n for n in notes):
+                failures.append("进度通知缺少 progress 字段")
+            if not any("第" in (n.get("message") or "") for n in notes):
+                failures.append("进度通知没有带上 message")
+
+        # 7) 没给 token 就不要发进度（别往 stdio 里灌无主通知）
+        before = len(progress_notifs(cap))
+        send(req(7, "tools/call", {"name": "fake_progress", "arguments": {}}))
+        m = latest(cap, 7, timeout=6)
+        if not m or "result" not in m:
+            failures.append("不带 progressToken 的调用没有正常返回")
+        if len(progress_notifs(cap)) != before:
+            failures.append("没给 progressToken 却发了进度通知")
     finally:
         close()
         sys.stdin, sys.stdout, sys.stderr = real_in, real_out, real_err

@@ -82,6 +82,12 @@ md、代码等）。和 `ask_file` 的区别：这是**真的把文件发进对�
 `ask` 超时不会报失败，而是返回 `{"ok": false, "status": "running", "progress": …, "conversation_id": …}`；
 拿这个 `conversation_id` 调 `doubao_wait` 接着等，别重发问题（重发会在同一会话里再问一遍）。
 
+**进度通知**：等的时候不想干瞪眼，就在 `tools/call` 里带 `params._meta.progressToken`
+（随便给个字符串或数字）。`doubao_ask` / `doubao_wait` 会每 2 秒推一条
+`notifications/progress`，`progress` 是已等秒数、`total` 是该次 `timeout` 秒，
+`message` 是界面上读到的阶段文本（读不到就写「已等 N 秒」）。
+不给 token 就一条都不发，所以老客户端不受影响。
+
 ### doubao_conversations
 
 ```json
