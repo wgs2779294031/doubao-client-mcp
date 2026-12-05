@@ -44,7 +44,7 @@ from .cdp_client import (DoubaoCDP, CDPError, CancelledError, StillRunning,
                          NeedsChoice, DEFAULT_CDP_PORT, CLIENT_EXE,
                          cloud_workdir)
 
-SERVER_VERSION = "1.13.0"
+SERVER_VERSION = "1.13.1"
 
 # 本服务真实支持的协议版本，从新到旧。握手时：客户端报的版本在表里就回它，
 # 不在表里就回我们的最高版本，由客户端决定要不要继续——不能把客户端的版本原样抄回去。
