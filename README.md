@@ -61,6 +61,11 @@
 | 流式输出 / 中途取消 | 🟡 仍是一次性返回；取消会先试着点停止按钮、再退回发 Esc，停在哪儿以界面为准，拿不到已生成的部分 |
 | 富内容 | 🟡 回复文本照旧只给文字；但**工作模式落盘的产物会带回路径**（`artifacts` / `artifact_dir`） |
 | 并发 | 🟡 界面操作串行（一个窗口，点击/输入必须排队），但**任务可以重叠**：A 会话还在跑时切到 B 派活没问题，A 在服务端继续跑，之后切回来用 `doubao_wait` 收结果（实测见「多会话并行」一节） |
+| 并发 | 🟡 界面操作串行（一个窗口，点击/输入必须排队），但**任务可以重叠**：A 会话还在跑时切到 B 派活没问题，A 在服务端继续跑，之后切回来用 `doubao_wait` 收结果（实测见「多会话并行」一节） |
+| 界面自检 | ✅ `doubao_status` 的 `health` 给出关键节点命中数、缺哪些必需项、现在有没有弹窗或选项面板挡着；`warnings` 直接说人话 |
+| 出错截图 | ✅ 报错时自动抓一张现场图，返回里带 `screenshot` 路径（默认系统临时目录 `doubao-mcp-shots/`，可用 `DOUBAO_MCP_SHOT_DIR` 改） |
+| 断线恢复 | ✅ 只读调用遇到 CDP 连接断了会自动重连重试一次；`Input.*` 不重放（免得打两遍字），直接报错 |
+| 弹窗阻断 | ✅ 等待中弹出模态弹窗（`role=alertdialog` / `role=dialog`）会提前返回 `status=blocked`，带弹窗文案和按钮；没人点掉就不会干等到超时 |
 | 跨平台 | ❌ 仅 Windows 验证过 |
 
 ## 这个项目做什么
@@ -218,6 +223,7 @@ python server.py --call doubao_ask \
 | 工具调用排队 | 协议层可并发，但豆包窗口只有一个，多个 ask 的界面动作仍然串行；真正的并行发生在任务已经在豆包那边跑起来之后 |
 | 并发数未知 | 豆包账号侧允许多少任务同时跑没有测过，不建议一次开十几个会话压测 |
 | 切走看不到进度 | 进度通知只属于正在等待的那次调用；切到别的会话后，原任务只能等它完成再切回来收 |
+| 弹窗会中断等待 | 界面上出现模态弹窗（`role=alertdialog`/`dialog`，比如登录失效、确认框）时，`ask`/`wait` 会提前返回 `status=blocked` 并带上弹窗文案与按钮——需要人去客户端点掉，再 `doubao_wait` 接着等 |
 | 取消不撤消息 | 取消时会试着点停止按钮、找不到就发 Esc，但按钮没有稳定标识，停不停得下来以界面为准 |
 | 工作模式会反问 | 会弹选项面板要求先选。`ask` 返回 `status=awaiting_choice` + 选项列表（含单选/多选、第几题），用 `doubao_choose` 选，不会干等到超时 |
 | 长任务超时 | 工作模式常见 3–6 分钟且聊天区可能一直没有正文。超时不再当作失败：返回 `status=running` + `progress` + `conversation_id`，可接 `doubao_wait` 继续等 |
@@ -292,6 +298,50 @@ Input.dispatchKeyEvent(key='Enter')
 - 任务中途弹选项面板会一直挂着，没人答就停在那儿，要定期扫 `awaiting_choice`；
 - 所有子会话共用同一账号、同一客户端、同一套默认权限和环境；
 - `artifacts` 只覆盖那次 `ask` 的时间窗，切换会话后要重新收。
+
+### 故障自检与恢复（v1.14.0）
+
+客户端改版最怕「坏了但看不出哪儿坏了」。这版把能探测的都摆到明面上：
+
+- `doubao_status` 新增 `health` 与 `warnings`：
+  - `health.selectors`：7 个关键节点的命中数（`input_box` / `contenteditable` /
+    `send_button` / `mode_chip` / `model_chip` / `conversation_item` / `message_text`）；
+  - `health.missing_required`：必需节点（`input_box` 或 `contenteditable`）缺失时列出来，
+    此时 `usable=false`，不会让调用方白跑一趟；
+  - `health.dialog` / `health.options_panel`：现在有没有弹窗、选项面板挡着。
+  - `send_button` 只在输入框有字等状态下才出现，按可选项处理，缺了不报警。
+- 出错自动截图：工具报 CDP 错误时顺手 `Page.captureScreenshot` 存一张现场图，
+  返回字段 `screenshot` 是绝对路径。默认落 `%TEMP%\doubao-mcp-shots\doubao-时间戳.png`，
+  可用环境变量 `DOUBAO_MCP_SHOT_DIR` 改目录。
+- 断线自动重连：`_call` 遇到连接断开类异常（WebSocket 已关闭、连接重置、BrokenPipe），
+  且方法是只读的（`Runtime.evaluate` / `Page.captureScreenshot` / `Page.navigate`）时，
+  重新找 `doubao-chat` 目标、重连并重试一次；「等超时」不算断线，不重连；
+  `Input.insertText` / `dispatchKeyEvent` / `dispatchMouseEvent` 不重放——
+  发到一半断了宁可报错，也不能把字打两遍。
+- 弹窗不再干等：等待循环每轮顺带查可见的 `[role=alertdialog]`、`[role=dialog]`，
+  发现就抛 `BlockedDialog`，服务端回 `status=blocked` + `dialog: {text, buttons}` + 会话 ID；
+  `doubao_wait` 也补上了选项面板识别（以前只有 `ask` 会），反问时回
+  `status=awaiting_choice` + `choices`，不再拖到超时。
+- 踩过的小坑：判断弹窗可见不能用 `offsetParent !== null`——`position:fixed` 的弹窗
+  `offsetParent` 恒为 null，会漏判；改用 `getBoundingClientRect()` 宽高 +
+  computedStyle 的 display/visibility/opacity。
+- 真机验证：往页面里注入一个临时 `role=alertdialog`（fixed 定位）→ `blocking_dialog()`
+  正确读出文案和按钮；注入后调 `ask`，11.3 秒抛 `BlockedDialog`；撤掉弹窗后
+  `wait_for_answer` 收齐 206 字正文，接着再问一句「只回复两个字：正常」20 秒返回「正常」。
+  新增 `tests/test_resilience.py`（23 条，不需客户端）。
+
+### 窗口最小化（后台）还能用吗
+
+能，实测（2026-12-27）：
+
+1. 窗口可见 → Win32 `ShowWindow(SW_MINIMIZE)` 最小化（`IsIconic=True`，
+   `document.visibilityState=hidden`）；
+2. 调 `doubao_ask` 问「只回复两个字：后台」，25.5 秒返回「后台」；
+3. 整个过程中窗口保持最小化、没有被弹出来；`SW_RESTORE` 后窗口宽度/高度原样（987×732）。
+
+顺带发现：带独立 `--user-data-dir` + `--remote-debugging-port=9333` 可以起第二个豆包实例
+（多出一个「豆包」窗口，9333 的 CDP 可用，主实例 9222 不受影响）；
+但独立配置是全新未登录状态，需要重新扫码，而且本工具端口目前写死默认 9222。
 
 ### 反问澄清：选项面板长什么样
 
@@ -392,6 +442,29 @@ mtime 晚于本次任务开始时间（留 120 秒容差），否则会把面板
   正确返回"收到"，且 `conversation_id` 与请求一致（未串到其他会话）
 
 ## 变更记录
+
+**2026-12-27 · v1.14.0 故障自检与恢复**
+
+- `doubao_status` 增加界面自检：`health.selectors` 给出 7 个关键节点的命中数，
+  `missing_required` 列出缺失的必需节点（缺了 `usable=false`），
+  `health.dialog` / `health.options_panel` 报告有没有东西挡路，`warnings` 用大白话汇总。
+- 出错自动截图：`doubao_ask` / `wait` / `choose` / `messages` 等工具报 CDP 错误时，
+  自动存一张现场图，返回里多一个 `screenshot` 绝对路径（默认系统临时目录
+  `doubao-mcp-shots/`，环境变量 `DOUBAO_MCP_SHOT_DIR` 可改）。
+- CDP 断线自动重连：只读方法（`Runtime.evaluate` / `Page.captureScreenshot` /
+  `Page.navigate`）遇到连接断开，重找页面、重连、重试一次；`Input.*` 不重放；
+  socket 等了太久（超时）不算断线。
+- 弹窗探测：等待循环里检查可见的 `role=alertdialog` / `role=dialog`，有就抛
+  `BlockedDialog`，`doubao_ask` / `wait` / `choose` / `ask_file` 统一回
+  `status="blocked"` + `dialog:{text, buttons}`；`doubao_wait` 也补上选项面板识别
+  （回 `status="awaiting_choice"` + `choices`），不再傻等到超时。
+- 修复：可见性判断不能用 `offsetParent`——`position:fixed` 的弹窗 `offsetParent`
+  恒为 null；改看 `getBoundingClientRect()` + computedStyle。
+- 新增 `tests/test_resilience.py`（23 条）。真机端到端：注入假弹窗 → 11.3 秒
+  抛 `BlockedDialog` → 撤掉后 `wait_for_answer` 收齐 206 字 → 再问一句 20 秒正常返回。
+- 顺带实测「后台调用」：窗口最小化后照常可调用（25.5 秒拿到回复，窗口全程不弹出）；
+  带独立 `--user-data-dir` 和 9333 端口可起第二个实例（全新未登录）。
+- 版本号 1.13.1 → 1.14.0。
 
 **2026-12-05 · v1.13.1 多会话到底能不能并行，测清楚了**
 

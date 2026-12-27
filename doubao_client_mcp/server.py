@@ -41,10 +41,10 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 from .cdp_client import (DoubaoCDP, CDPError, CancelledError, StillRunning,
-                         NeedsChoice, DEFAULT_CDP_PORT, CLIENT_EXE,
+                         NeedsChoice, BlockedDialog, DEFAULT_CDP_PORT, CLIENT_EXE,
                          cloud_workdir)
 
-SERVER_VERSION = "1.13.1"
+SERVER_VERSION = "1.14.0"
 
 # 本服务真实支持的协议版本，从新到旧。握手时：客户端报的版本在表里就回它，
 # 不在表里就回我们的最高版本，由客户端决定要不要继续——不能把客户端的版本原样抄回去。
@@ -352,7 +352,8 @@ TOOLS = [
     },
     {
         "name": "doubao_status",
-        "description": "检查豆包客户端是否可调用（CDP 端口、登录态、输入框是否就绪）",
+        "description": ("检查豆包客户端是否可调用（CDP 端口、登录态、输入框是否就绪），"
+                        "并自检关键界面节点在不在、现在有没有弹窗/选项面板挡路"),
         "inputSchema": {
             "type": "object",
             "properties": {}
@@ -380,6 +381,21 @@ TOOLS = [
 
 
 # ─────────────────────────── 工具实现 ───────────────────────────
+
+def _shot_note() -> dict:
+    """出错时顺手抓一张现场截图，返回 {"screenshot": 路径}；抓不到就返回 {}。
+
+    失败原因很多时候光看 error 文案看不出来（比如页面卡在某个动画、
+    输入框被别的浮层盖住），有张图能省掉一轮来回问。
+    截图默认落在系统临时目录 doubao-mcp-shots/ 下，可用环境变量
+    DOUBAO_MCP_SHOT_DIR 改位置。
+    """
+    try:
+        with DoubaoCDP() as db:
+            return {"screenshot": db.screenshot()}
+    except Exception:
+        return {}
+
 
 def tool_doubao_ask(question: str, timeout: int = 300,
                     conversation_id: str = "", cancel=None,
@@ -475,6 +491,17 @@ def tool_doubao_ask(question: str, timeout: int = 300,
                      "用 doubao_choose 选，任务会接着跑" if e.multi else
                      "用 doubao_choose(choice=序号或标题) 选一个，任务会接着跑"),
         }
+    except BlockedDialog as e:
+        # 界面上有弹窗挡着：别让调用方以为还在跑，直接把弹窗内容交回去
+        return {
+            "ok": False,
+            "status": "blocked",
+            "error": str(e),
+            "dialog": e.dialog,
+            "conversation_id": e.conversation_id,
+            "hint": "豆包界面上弹了对话框，没人点掉任务就没法继续。"
+                    "去客户端窗口把它处理掉，再 doubao_wait(conversation_id=...) 接着等",
+        }
     except StillRunning as e:
         # 工作模式跑长任务是常态，超时不该是「失败」：
         # 把进度、已落盘产物、会话 ID 都交出去，让调用方接着等
@@ -492,9 +519,9 @@ def tool_doubao_ask(question: str, timeout: int = 300,
                     "或把 timeout 调大重发（重发会在同一会话里再问一遍，慎用）",
         }
     except CDPError as e:
-        return {"ok": False, "error": str(e), "hint": _hint()}
+        return {"ok": False, "error": str(e), "hint": _hint(), **_shot_note()}
     except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint()}
+        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint(), **_shot_note()}
 
 
 def tool_doubao_wait(conversation_id: str = "", timeout: int = 600) -> dict:
@@ -514,10 +541,35 @@ def tool_doubao_wait(conversation_id: str = "", timeout: int = 600) -> dict:
         return {"ok": True, **res}
     except CancelledError:
         raise
+    except NeedsChoice as e:
+        # wait 途中任务开始反问：别继续等到超时，把选项交回去让人选
+        return {
+            "ok": False,
+            "status": "awaiting_choice",
+            "error": str(e),
+            "question": e.question,
+            "choices": e.choices,
+            "multi": e.multi,
+            "step": e.step,
+            "conversation_id": e.conversation_id or conversation_id,
+            "hint": ("这是多选题，choice 用逗号分隔，如 \"1,3\"；"
+                     "用 doubao_choose 选，任务会接着跑" if e.multi else
+                     "用 doubao_choose(choice=序号或标题) 选一个，任务会接着跑"),
+        }
+    except BlockedDialog as e:
+        return {
+            "ok": False,
+            "status": "blocked",
+            "error": str(e),
+            "dialog": e.dialog,
+            "conversation_id": e.conversation_id or conversation_id,
+            "hint": "豆包界面上弹了对话框，没人点掉任务就没法继续。"
+                    "去客户端窗口把它处理掉，再 doubao_wait 接着等",
+        }
     except CDPError as e:
-        return {"ok": False, "error": str(e), "hint": _hint()}
+        return {"ok": False, "error": str(e), "hint": _hint(), **_shot_note()}
     except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint()}
+        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint(), **_shot_note()}
 
 
 def tool_doubao_choose(choice: str = "", timeout: int = 300,
@@ -567,10 +619,20 @@ def tool_doubao_choose(choice: str = "", timeout: int = 300,
             "choices": e.choices,
             "hint": "又弹了新的选项，再调一次 doubao_choose",
         }
+    except BlockedDialog as e:
+        return {
+            "ok": False,
+            "status": "blocked",
+            "error": str(e),
+            "dialog": e.dialog,
+            "conversation_id": e.conversation_id,
+            "hint": "豆包界面上弹了对话框，没人点掉任务就没法继续。"
+                    "去客户端窗口把它处理掉，再 doubao_wait(conversation_id=...) 接着等",
+        }
     except CDPError as e:
-        return {"ok": False, "error": str(e), "hint": _hint()}
+        return {"ok": False, "error": str(e), "hint": _hint(), **_shot_note()}
     except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint()}
+        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint(), **_shot_note()}
 
 
 def tool_doubao_conversations(limit: int = 20, keyword: str = "") -> dict:
@@ -585,9 +647,9 @@ def tool_doubao_conversations(limit: int = 20, keyword: str = "") -> dict:
             "conversations": items,
         }
     except CDPError as e:
-        return {"ok": False, "error": str(e), "hint": _hint()}
+        return {"ok": False, "error": str(e), "hint": _hint(), **_shot_note()}
     except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint()}
+        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint(), **_shot_note()}
 
 
 def tool_doubao_conversation() -> dict:
@@ -596,9 +658,9 @@ def tool_doubao_conversation() -> dict:
             conv = db.current_conversation()
         return {"ok": bool(conv.get("conversation_id")), **conv}
     except CDPError as e:
-        return {"ok": False, "error": str(e), "hint": _hint()}
+        return {"ok": False, "error": str(e), "hint": _hint(), **_shot_note()}
     except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint()}
+        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint(), **_shot_note()}
 
 
 def tool_doubao_messages(conversation_id: str = "", limit: int = 30,
@@ -609,9 +671,9 @@ def tool_doubao_messages(conversation_id: str = "", limit: int = 30,
                            limit=limit, max_chars=max_chars)
         return {"ok": True, **r}
     except CDPError as e:
-        return {"ok": False, "error": str(e), "hint": _hint()}
+        return {"ok": False, "error": str(e), "hint": _hint(), **_shot_note()}
     except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint()}
+        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint(), **_shot_note()}
 
 
 def tool_doubao_library(kind: str = "workbench", limit: int = 30,
@@ -622,9 +684,9 @@ def tool_doubao_library(kind: str = "workbench", limit: int = 30,
                            restore=restore)
         return {"ok": True, **r}
     except CDPError as e:
-        return {"ok": False, "error": str(e), "hint": _hint()}
+        return {"ok": False, "error": str(e), "hint": _hint(), **_shot_note()}
     except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint()}
+        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint(), **_shot_note()}
 
 
 def tool_doubao_ask_file(question: str, path: str, timeout: int = 600,
@@ -640,10 +702,34 @@ def tool_doubao_ask_file(question: str, path: str, timeout: int = 600,
         return {"ok": True, "answer": ans, "path": path}
     except CancelledError:
         raise
+    except NeedsChoice as e:
+        return {
+            "ok": False,
+            "status": "awaiting_choice",
+            "error": str(e),
+            "question": e.question,
+            "choices": e.choices,
+            "multi": e.multi,
+            "step": e.step,
+            "conversation_id": e.conversation_id,
+            "hint": ("这是多选题，choice 用逗号分隔，如 \"1,3\"；"
+                     "用 doubao_choose 选，任务会接着跑" if e.multi else
+                     "用 doubao_choose(choice=序号或标题) 选一个，任务会接着跑"),
+        }
+    except BlockedDialog as e:
+        return {
+            "ok": False,
+            "status": "blocked",
+            "error": str(e),
+            "dialog": e.dialog,
+            "conversation_id": e.conversation_id,
+            "hint": "豆包界面上弹了对话框，没人点掉任务就没法继续。"
+                    "去客户端窗口把它处理掉，再 doubao_wait(conversation_id=...) 接着等",
+        }
     except CDPError as e:
-        return {"ok": False, "error": str(e), "hint": _hint()}
+        return {"ok": False, "error": str(e), "hint": _hint(), **_shot_note()}
     except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint()}
+        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint(), **_shot_note()}
 
 
 def tool_doubao_models() -> dict:
@@ -653,15 +739,31 @@ def tool_doubao_models() -> dict:
             cur = db.current_model()
         return {"ok": bool(items), "current": cur, "count": len(items), "models": items}
     except CDPError as e:
-        return {"ok": False, "error": str(e), "hint": _hint()}
+        return {"ok": False, "error": str(e), "hint": _hint(), **_shot_note()}
     except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint()}
+        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint(), **_shot_note()}
 
 
 def tool_doubao_status() -> dict:
     st = DoubaoCDP().status()
     st["client_exe_exists"] = os.path.exists(CLIENT_EXE)
-    st["usable"] = bool(st.get("cdp_alive") and st.get("has_input") and st.get("logged_in"))
+    health = st.get("health") or {}
+    missing = health.get("missing_required") or []
+    warnings = []
+    if st.get("cdp_alive") and not st.get("error") and health and not health.get("error"):
+        if missing:
+            warnings.append("关键界面节点缺失：%s。客户端可能刚改版，或页面还没加载好"
+                            % "、".join(missing))
+        if health.get("dialog"):
+            warnings.append("界面上有弹窗挡着：%s"
+                            % ((health["dialog"].get("text") or "")[:60]))
+        if health.get("options_panel"):
+            warnings.append("界面上有待选的选项面板，可用 doubao_choose 回答")
+    st["selectors_ok"] = (not missing) if health and not health.get("error") else None
+    st["warnings"] = warnings
+    # 关键节点缺失（改版或没加载完）时不算可用，别让调用方白跑一趟
+    st["usable"] = bool(st.get("cdp_alive") and st.get("has_input")
+                        and st.get("logged_in") and not missing)
     st["server_version"] = SERVER_VERSION
     return st
 

@@ -100,6 +100,15 @@ md、代码等）。和 `ask_file` 的区别：这是**真的把文件发进对�
 但界面动作始终串行——只有一个窗口，聚焦、输入、回车要排队。
 切走之后原任务没有进度可看，中途弹选项面板也没人答，得定期回来 `doubao_choose`。
 
+**弹窗会提前返回**：界面出现模态弹窗（登录失效、确认框等，`role=alertdialog` / `dialog`）时，
+`ask` / `wait` / `choose` 不会傻等到超时，而是返回 `status="blocked"` + `dialog: {text, buttons}`；
+需要去客户端窗口把弹窗点掉，再用 `doubao_wait(conversation_id=...)` 接着等。
+`doubao_wait` 途中遇到选项面板也会返回 `status="awaiting_choice"` + `choices`。
+
+**出错会带现场截图**：返回 `ok:false` 并且有 `screenshot` 字段时，那是出错瞬间的窗口截图绝对路径
+（默认在系统临时目录 `doubao-mcp-shots/`，环境变量 `DOUBAO_MCP_SHOT_DIR` 可改）。
+CDP 连接要是半路断了，只读调用会自动重连重试一次，不用手动重来。
+
 ### doubao_conversations
 
 ```json
@@ -193,6 +202,10 @@ md、代码等）。和 `ask_file` 的区别：这是**真的把文件发进对�
 ### doubao_status
 
 检查可用性：CDP 端口、登录态、输入框是否就绪。返回里 `usable: true` 才表示能调用。
+还会做界面自检：`health.selectors`（7 个关键节点的命中数）、`health.missing_required`
+（缺了哪些必需节点；缺了 `usable` 直接为 false）、`health.dialog` / `health.options_panel`
+（现在有没有弹窗或选项面板挡着），`warnings` 用一句话总结。
+`server_version` 告诉你对面跑的是哪一版。
 
 ### doubao_launch
 
@@ -213,10 +226,11 @@ doubao_status()  →  usable: true
 豆包做多步任务时会显示“共用时 X 分 X 秒”的执行过程。读目录、分析图片这类任务实测 3–5 分钟。
 建议：普通问答 300，文件/目录分析 600，复杂任务 900。
 
-**3. 单会话串行**
+**3. 界面动作串行，任务可重叠**
 
-每次 `ask` 都在当前聊天窗口发消息。**不要并发调用**，会串消息。
-需要并行就多开几个客户端实例（不同 CDP 端口 + 不同用户目录）。
+每次 `ask` 都在当前聊天窗口发消息，点击/输入/回车要排队，别指望两个任务同时打字；
+但任务发出去后在豆包那边继续跑，可以切到别的会话干别的（见上面「多会话并行」），
+用 `doubao_wait` 收结果。窗口最小化时也能调用，任务期间窗口不会被弹出来。
 
 **4. 豆包会自己调工具**
 
@@ -235,8 +249,9 @@ doubao_status()  →  usable: true
 | 不能切模型/开关 | 模型可以挑（`model`），深度思考、联网开关跟随客户端当前设置 |
 | 无流式 | 只能等整段回复；回复里的图片/卡片不会返回 |
 | 取消≠撤回 | 取消会先点停止按钮（有 testid，认得准）、找不到再发 Esc；停没停以返回的 `stopped` 为准，已生成的部分拿不到。任务开工前的工具执行阶段界面上没有停止按钮，这段窗口无从停止 |
-| 工作模式会反问 | 需求太笼统时它会反问澄清停在那儿等选，调用方会一直等到超时 |
-| 工具排队 | 协议层可并发（长任务不再堵住 tools/list），但豆包窗口只有一个，多个 ask 仍串行 |
+| 工作模式会反问 | 需求太笼统时它会反问澄清，`ask`/`wait` 会返回 `status=awaiting_choice` + 选项，用 `doubao_choose` 选 |
+| 模态弹窗挡路 | 登录失效、确认框这类弹窗出现时返回 `status=blocked` + `dialog`，得人去客户端点掉，再 `doubao_wait` 接着等 |
+| 工具排队 | 协议层可并发（长任务不再堵住 tools/list），但豆包窗口只有一个，多个 ask 的界面动作仍排队 |
 | 响应慢 | 每个请求至少 10 秒，复杂任务数分钟 |
 | 界面会动 | 调用时能看到输入框被填入、消息发送，这是真实的 UI 操作 |
 | 依赖中文界面 | 元素选择器基于当前界面结构，豆包大改版可能需要更新 |
@@ -251,6 +266,10 @@ doubao_status()  →  usable: true
 | `找不到输入框` | 停在登录页或加载中，检查 `doubao_status` 的 `logged_in` |
 | 返回内容只有 `免费 / 今天 xx:xx` | 提取逻辑取到了元信息节点，属异常，重试一次 |
 | 等待超时 | 任务太重，加大 `timeout` |
+| 返回 `status=blocked` | 界面上有模态弹窗挡着，看 `dialog.text`，去客户端点掉再 `doubao_wait` |
+| 返回 `status=awaiting_choice` | 豆包在反问，用 `doubao_choose` 选一个 |
+| `doubao_status` 的 `missing_required` 非空 | 客户端可能改版或页面没加载完，看 `warnings` 和 `health.selectors` |
+| 报错里带 `screenshot` | 打开这张图看出错瞬间界面卡在哪 |
 | 回复串到上一个问题 | 并发了，改成串行 |
 
 ## 实现说明

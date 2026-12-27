@@ -18,14 +18,18 @@
     请求必须由客户端自己发出。网页接口会被平台风控拒绝（错误码 710022004），
     本项目不构造 HTTP 请求，只在真实客户端里完成输入和发送。
 """
+import base64
 import json
 import os
 import re
+import tempfile
 import time
 import subprocess
 
 import requests
 from websocket import create_connection
+from websocket import (WebSocketConnectionClosedException,
+                       WebSocketTimeoutException)
 
 
 DEFAULT_CDP_PORT = 9222
@@ -178,6 +182,38 @@ class StillRunning(CDPError):
         self.answer = answer or ""
 
 
+class BlockedDialog(CDPError):
+    """界面上弹了模态对话框（确认框、提示框），不处理就没法继续。
+
+    跟 NeedsChoice 的区别：选项面板是任务自己在问问题（能用 doubao_choose 答），
+    对话框是客户端/系统的确认（登录失效、确认删除、权限提示），
+    得先去客户端窗口把它处理掉。
+    """
+
+    def __init__(self, message: str, dialog: dict = None,
+                 conversation_id: str = ""):
+        super().__init__(message)
+        self.dialog = dialog or {}
+        self.conversation_id = conversation_id or ""
+
+
+# 界面关键节点自检清单：(名字, 选择器, 是不是必须有)
+# 豆包客户端一改版，先看这张表哪项变成 0 就知道哪儿坏了。
+SELECTOR_CHECKS = [
+    ("input_box", '[data-testid="chat_input_input"]', True),
+    ("contenteditable", '[contenteditable="true"]', True),
+    ("send_button", '[data-testid="chat_input_send_button"]', False),
+    ("mode_chip", '[data-testid="chat_input_action_mode"]', False),
+    ("model_chip", '[data-testid="chat_input_action_model"]', False),
+    ("conversation_item", '[data-testid="conversation-list-v2-item"]', False),
+    ("message_text", '[data-testid="message_text_content"]', False),
+]
+
+# _call 里允许「掉线重连后再试一次」的方法。只读类才重放：
+# Input.* 如果一半断了，重放可能把字打两遍，宁可报错。
+_RECONNECT_SAFE = ("Runtime.evaluate", "Page.captureScreenshot", "Page.navigate")
+
+
 class DoubaoCDP:
     """连接豆包客户端"""
 
@@ -269,12 +305,20 @@ class DoubaoCDP:
 
     # ---------- CDP 基础调用 ----------
 
-    def _call(self, method: str, params: dict = None, timeout: int = 90) -> dict:
+    def _call(self, method: str, params: dict = None, timeout: int = 90,
+              _retry: bool = True) -> dict:
         if not self.ws:
             raise CDPError("未连接，先调用 connect()")
         self._mid += 1
         mid = self._mid
-        self.ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+        payload = json.dumps({"id": mid, "method": method, "params": params or {}})
+        try:
+            self.ws.send(payload)
+        except Exception as e:
+            if self._can_reconnect(method, e, _retry):
+                self._reconnect()
+                return self._call(method, params, timeout, _retry=False)
+            raise CDPError(f"CDP 发送失败（{method}）: {type(e).__name__}: {e}")
         deadline = time.time() + timeout
         while time.time() < deadline:
             try:
@@ -282,12 +326,41 @@ class DoubaoCDP:
             except Exception as e:
                 # 以前这里 break 后静默返回 {}，上层把 None 当成「没有消息」，
                 # 于是一路空转到超时，真实原因全丢。现在直接抛出。
+                # 但连接断了（客户端重启/页面刷新）不算死局：只读方法重连后重试一次。
+                if self._can_reconnect(method, e, _retry):
+                    self._reconnect()
+                    return self._call(method, params, timeout, _retry=False)
                 raise CDPError(f"CDP 读取失败（{method}）: {type(e).__name__}: {e}")
             if msg.get("id") == mid:
                 if "error" in msg:
                     raise CDPError(f"CDP 返回错误（{method}）: {msg['error']}")
                 return msg
         raise CDPError(f"CDP 无响应（{method}，等待 {timeout}s）")
+
+    @staticmethod
+    def _looks_like_drop(e: Exception) -> bool:
+        """这个异常是不是「连接没了」，而不是「等太久」或普通错误。"""
+        if isinstance(e, WebSocketTimeoutException):
+            return False
+        if isinstance(e, (WebSocketConnectionClosedException, ConnectionError,
+                          BrokenPipeError, OSError)):
+            return True
+        # websocket-client 老版本没有专门的类，靠文案兜底
+        s = str(e).lower()
+        return any(k in s for k in ("already closed", "connection closed",
+                                    "broken pipe", "connection reset"))
+
+    def _can_reconnect(self, method: str, err: Exception, retry: bool) -> bool:
+        return bool(retry and method in _RECONNECT_SAFE
+                    and self._looks_like_drop(err))
+
+    def _reconnect(self) -> None:
+        """CDP 连接断了就重连（重新找 doubao-chat 目标，页面可能已经换了）"""
+        try:
+            self.close()
+        except Exception:
+            pass
+        self.connect()
 
     def ev(self, expr: str, await_p: bool = False, timeout: int = 60000):
         """执行 JS，返回值"""
@@ -302,6 +375,108 @@ class DoubaoCDP:
             exc = res["exceptionDetails"]
             raise CDPError(f"JS 异常: {exc.get('text')} {exc.get('exception', {}).get('description', '')}")
         return (res.get("result") or {}).get("value")
+
+    def screenshot(self, path: str = None) -> str:
+        """抓一张当前窗口的截图，存到本地，返回绝对路径。
+
+        默认存到系统临时目录的 doubao-mcp-shots/ 下；
+        想放别处就设环境变量 DOUBAO_MCP_SHOT_DIR，或者直接传 path。
+        """
+        if not self.ws:
+            self.connect()
+        r = self._call("Page.captureScreenshot", {"format": "png"}, timeout=15000)
+        data = (r.get("result") or {}).get("data") or ""
+        if not data:
+            raise CDPError("截图失败：CDP 返回空数据")
+        if not path:
+            folder = (os.environ.get("DOUBAO_MCP_SHOT_DIR")
+                      or os.path.join(tempfile.gettempdir(), "doubao-mcp-shots"))
+            os.makedirs(folder, exist_ok=True)
+            path = os.path.join(folder,
+                                "doubao-%s.png" % time.strftime("%Y%m%d-%H%M%S"))
+        with open(path, "wb") as f:
+            f.write(base64.b64decode(data))
+        return os.path.abspath(path)
+
+    def blocking_dialog(self) -> dict:
+        """当前有没有挡路的模态弹窗（确认框、提示框）。
+
+        有就返回 {"text": 弹窗文案前 200 字, "buttons": [按钮文字]}；没有返回 {}。
+        只认可见的 role=alertdialog / role=dialog。
+        """
+        if not self.ws:
+            self.connect()
+        raw = self.ev("""(() => {
+          // 不能只看 offsetParent：position:fixed 的弹窗 offsetParent 恒为 null
+          const vis = e => {
+            if (!e) return false;
+            const r = e.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) return false;
+            const s = getComputedStyle(e);
+            return s.display !== 'none' && s.visibility !== 'hidden'
+                   && s.opacity !== '0';
+          };
+          const dlg = [...document.querySelectorAll(
+              '[role="alertdialog"], [role="dialog"]')].find(vis);
+          if (!dlg) return '';
+          const text = (dlg.innerText || '').trim().slice(0, 200);
+          const buttons = [...dlg.querySelectorAll('button')].filter(vis)
+            .map(b => (b.innerText || b.getAttribute('aria-label') || '').trim())
+            .filter(Boolean).slice(0, 6);
+          return JSON.stringify({text: text, buttons: buttons});
+        })()""", timeout=8000)
+        if not raw:
+            return {}
+        try:
+            d = json.loads(raw) if isinstance(raw, str) else raw
+        except Exception:
+            return {}
+        return d if d and (d.get("text") or d.get("buttons")) else {}
+
+    def health(self) -> dict:
+        """界面自检：关键选择器还在不在、现在有没有弹窗/选项面板挡着。
+
+        返回 {"selectors": {名字: 命中数}, "missing_required": [缺失的必需项],
+              "dialog": {...} 或 null, "options_panel": bool}
+        """
+        if not self.ws:
+            self.connect()
+        spec = [[name, sel] for name, sel, _req in SELECTOR_CHECKS]
+        raw = self.ev("""(() => {
+          const spec = %s;
+          const selectors = {};
+          for (const [name, sel] of spec) {
+            selectors[name] = document.querySelectorAll(sel).length;
+          }
+          const vis = e => {
+            if (!e) return false;
+            const r = e.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) return false;
+            const s = getComputedStyle(e);
+            return s.display !== 'none' && s.visibility !== 'hidden'
+                   && s.opacity !== '0';
+          };
+          const dlg = [...document.querySelectorAll(
+              '[role="alertdialog"], [role="dialog"]')].find(vis);
+          let dialog = null;
+          if (dlg) dialog = {text: (dlg.innerText || '').trim().slice(0, 200)};
+          const opt = document.querySelector('[class*="interaction-options"]');
+          return JSON.stringify({selectors: selectors, dialog: dialog,
+                                 options_panel: !!(opt && vis(opt))});
+        })()""" % json.dumps(spec), timeout=10000)
+        try:
+            data = json.loads(raw) if raw else {}
+        except Exception:
+            data = {}
+        selectors = data.get("selectors") or {}
+        missing = [name for name, _sel, req in SELECTOR_CHECKS
+                   if req and not selectors.get(name)]
+        return {
+            "selectors": selectors,
+            "missing_required": missing,
+            "dialog": data.get("dialog"),
+            "options_panel": bool(data.get("options_panel")),
+        }
 
     # ---------- 状态查询 ----------
 
@@ -325,6 +500,10 @@ class DoubaoCDP:
                 "document.querySelectorAll('[contenteditable=\"true\"]').length"))
             body = self.ev("(document.body.innerText||'').slice(0,300)")
             info["logged_in"] = bool(body) and "登录" not in (body or "")[:150]
+            try:
+                info["health"] = self.health()
+            except Exception as e:
+                info["health"] = {"error": str(e)}
         except Exception as e:
             info["error"] = str(e)
         finally:
@@ -1565,6 +1744,16 @@ class DoubaoCDP:
                                   choices=again["choices"],
                                   multi=again.get("multi", False),
                                   step=again.get("step", ""))
+            # 界面上弹了确认框/提示框，没人点掉任务就永远卡着——别干等到超时
+            dlg = self.blocking_dialog()
+            if dlg:
+                try:
+                    cid = self.current_conversation().get("conversation_id") or ""
+                except Exception:
+                    cid = ""
+                raise BlockedDialog(
+                    "界面上有弹窗挡着：%s" % (dlg.get("text") or "")[:80],
+                    dialog=dlg, conversation_id=cid)
             state = self.task_state()
             quiet = 0 if state.get("working") else quiet + 1
             if on_progress:
@@ -1854,6 +2043,23 @@ class DoubaoCDP:
 
         while time.time() - start < timeout:
             time.sleep(poll)
+            # 任务在反问（选项面板）或界面被弹窗挡住：干等下去也不会有结果，
+            # 提前把状态交回去，别拖到超时
+            panel = self.choices()
+            if panel and panel.get("choices"):
+                raise NeedsChoice(
+                    "工作模式弹出了选项面板，需要先选一个才继续",
+                    question=panel.get("question", ""),
+                    choices=panel["choices"],
+                    conversation_id=conv.get("conversation_id") or "",
+                    multi=panel.get("multi", False),
+                    step=panel.get("step", ""))
+            dlg = self.blocking_dialog()
+            if dlg:
+                raise BlockedDialog(
+                    "界面上有弹窗挡着：%s" % (dlg.get("text") or "")[:80],
+                    dialog=dlg,
+                    conversation_id=conv.get("conversation_id") or "")
             state = self.task_state()
             quiet = 0 if state.get("working") else quiet + 1
             if on_progress:
@@ -2173,6 +2379,16 @@ class DoubaoCDP:
                     question=panel.get("question", ""),
                     choices=panel["choices"], conversation_id=cid,
                     multi=panel.get("multi", False), step=panel.get("step", ""))
+            # 界面被模态弹窗挡住（登录失效、确认框之类）——没人点掉就永远等不到回复
+            dlg = self.blocking_dialog()
+            if dlg:
+                try:
+                    cid = self.current_conversation().get("conversation_id") or ""
+                except Exception:
+                    cid = ""
+                raise BlockedDialog(
+                    "界面上有弹窗挡着：%s" % (dlg.get("text") or "")[:80],
+                    dialog=dlg, conversation_id=cid)
             # 工作模式跑长任务时，聊天区可以长时间一个字都没有，
             # 只在右边写文件、中间刷步骤标签。所以要单独看「还在跑吗」。
             state = self.task_state()
