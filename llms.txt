@@ -10,10 +10,11 @@
 - 本项目只用客户端自身的 CDP 调试端口，在真实客户端界面里输入并发送，再把回复文本取出来。
 - 网页版跑在云端沙箱，读不到本机文件；只有桌面客户端是本机进程，才能读本地路径。
 
-## 提供的工具（MCP over stdio，共 9 个）
+## 提供的工具（MCP over stdio，共 12 个）
 
 - `doubao_ask(question: str, mode?: "work"|"chat", model?: str, files?: list[str], env?: str, permission?: str, project?: str, conversation_id?: str, restore?: bool) -> str` — 提问并返回回复正文；常见耗时 10–30 秒。默认新建**工作模式（办公任务）**：带文档编辑器、产物面板和本机文件权限；`mode="chat"` 才是普通对话。传 `conversation_id` 时在该会话继续，`mode`/`env`/`permission`/`project` 被忽略。`files` 是本地文件绝对路径，会真作为附件发进对话；`env` 取 local/cloud/设备名，`permission` 取 ask/auto/all，`project` 按名字前缀归组，三者只在新建时生效；工作模式新落盘的文件在返回值 `artifacts`（path/size/mtime）和 `artifact_dir` 里。
 - `doubao_ask_file(question: str, path: str) -> str` — 传本地文件或目录路径，由豆包自己读取；实测 3–5 分钟。
+- `doubao_cloud_get(conversation_id?: str, path?: str, dest?: str, timeout?: int, max_bytes?: int) -> dict` — 取回云电脑（env="cloud"）会话里的产物文件：path 留空先列云端目录，给路径则让云端终端 base64 贴回正文、本地解码并 sha256 校验，默认存 `~/Doubao/cloud/<会话ID>/<文件名>`；默认单文件上限 200KB，越大越慢；沙箱闲置回收后回 status=not_found。
 - `doubao_conversations(limit?: int, keyword?: str) -> list` — 列出侧边栏会话（标题 + conversation_id），只读，不切界面。
 - `doubao_library(kind?: "workbench"|"skill"|"plugin"|"partner", limit?: int, keyword?: str, restore?: bool) -> dict` — 读客户端功能页清单（工作台/技能/插件/工作伙伴），返回 name/category/desc/extra；kind 默认 workbench，limit 默认 30、0 为全量，restore 默认 true 读完切回原页面。实测 22/97/66 条，partner 页当前为空。
 - `doubao_messages(conversation_id?: str, limit?: int, max_chars?: int) -> dict` — 导出会话历史正文，按时间顺序返回 {role, text, message_id}；limit 默认 30、传 0 全量，max_chars 默认 4000、传 0 不截断。长会话走虚拟列表，会滚动扫描（70 条约 30 秒）；被客户端卸载正文的老消息从页面数据取回原文。只读。

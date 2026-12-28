@@ -12,6 +12,7 @@
 工具清单：
   doubao_ask(question, timeout, conversation_id)  提问（可指定会话继续聊）
   doubao_ask_file(question, path)        带本地路径提问（豆包自己去读文件）
+  doubao_cloud_get(conversation_id, path) 取回云电脑会话里的产物文件（base64 贴回正文）
   doubao_conversations(limit, keyword)   列出侧边栏会话（拿 conversation_id）
   doubao_conversation()                  当前正在哪个会话
   doubao_models()                        列出可选模型
@@ -28,6 +29,7 @@ import sys
 import os
 import json
 import time
+import hashlib
 import threading
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
@@ -43,8 +45,12 @@ for _stream in (sys.stdout, sys.stderr):
 from .cdp_client import (DoubaoCDP, CDPError, CancelledError, StillRunning,
                          NeedsChoice, BlockedDialog, DEFAULT_CDP_PORT, CLIENT_EXE,
                          cloud_workdir)
+from .cloud_fetch import (CloudFetchError, MAX_BYTES, list_prompt, meta_prompt,
+                          chunk_prompt, extract_b64_answer, decode_b64, parse_meta,
+                          parse_list_output, looks_not_found, resolve_cloud_path,
+                          local_save_path, plan_chunks, expected_chars)
 
-SERVER_VERSION = "1.14.0"
+SERVER_VERSION = "1.15.0"
 
 # 本服务真实支持的协议版本，从新到旧。握手时：客户端报的版本在表里就回它，
 # 不在表里就回我们的最高版本，由客户端决定要不要继续——不能把客户端的版本原样抄回去。
@@ -192,6 +198,48 @@ TOOLS = [
                 }
             },
             "required": ["question", "path"]
+        }
+    },
+    {
+        "name": "doubao_cloud_get",
+        "description": (
+            "把云电脑（env=\"cloud\"）会话里的产物文件取回本地。"
+            "云电脑沙箱在云端，本机看不到它的文件系统；本工具在同一个会话里追问云端终端，"
+            "让它用 base64 把文件内容贴回正文，本地解码、校验 sha256 后保存。"
+            "path 不传（或以 / 结尾）时先列出云端目录里的文件（大小+路径）；"
+            "传了文件路径就取回该文件（绝对路径，或相对云电脑工作目录的路径）。"
+            "默认保存到 ~/Doubao/cloud/<会话ID>/<文件名>，可用 dest 指定目录。"
+            "小文件一条追问就够（约 15~60 秒）；大文件按 120 行一段逐段要"
+            "（每段约 6.8KB、约 1.5~2 分钟；59.8KB 实测 9 段共约 16 分钟），越大越慢。"
+            "注意：云端沙箱闲置一段时间会被回收，隔太久再取文件会 not_found；"
+            "会话必须还是云电脑环境（界面胶囊显示「云电脑」）。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "conversation_id": {
+                    "type": "string",
+                    "description": "云电脑会话 ID；不传就用当前打开的会话（需要它也是云电脑会话）"
+                },
+                "path": {
+                    "type": "string",
+                    "description": "要取回的云端文件路径；不传或传目录（以 / 结尾）则列出云端目录里的文件"
+                },
+                "dest": {
+                    "type": "string",
+                    "description": "可选，本地保存目录；默认 ~/Doubao/cloud/<会话ID>/"
+                },
+                "timeout": {
+                    "type": "integer",
+                    "description": "每一条追问最多等多少秒，默认 240",
+                    "default": 240
+                },
+                "max_bytes": {
+                    "type": "integer",
+                    "description": "可取回的文件大小上限（字节），默认 200000",
+                    "default": 200000
+                }
+            }
         }
     },
     {
@@ -451,8 +499,9 @@ def tool_doubao_ask(question: str, timeout: int = 300,
         cwd = cloud_workdir(conv.get("conversation_id") or "") if cloud else ""
         note = None
         if cloud and not arts:
-            note = ("云电脑环境：本工具只回传本地文件，云端产物在 %s"
-                    "（用会话里的终端/文件面板取）" % (cwd or "云端工作目录"))
+            note = ("云电脑环境：本工具只回传本地文件，云端产物在 %s；"
+                    "用 doubao_cloud_get(conversation_id=..., path=...) 取回"
+                    "（不传 path 会先列出云端目录里的文件）" % (cwd or "云端工作目录"))
         elif not ans and arts:
             note = "工作模式这轮没有聊天正文，结果就在 artifacts 里"
         elif not ans and not arts:
@@ -732,6 +781,203 @@ def tool_doubao_ask_file(question: str, path: str, timeout: int = 600,
         return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint(), **_shot_note()}
 
 
+def tool_doubao_cloud_get(conversation_id: str = "", path: str = "",
+                          dest: str = "", timeout: int = 240,
+                          max_bytes: int = None, cancel=None) -> dict:
+    """取回云电脑会话里的产物文件；path 为空（或以 / 结尾）时列出云端目录。
+
+    做法：同一个云电脑会话里继续追问，云端终端把文件 base64 贴回正文，
+    本地解码 → 校验 sha256 → 落盘。小文件一条追问（20~60 秒）；大文件按
+    120 行一段逐段要（每段约 6.8KB 原文），越大越慢。
+    """
+    prog = _current_progress()
+
+    def tick(msg):
+        if prog:
+            try:
+                prog.update(message=msg)
+            except Exception:
+                pass
+
+    limit = MAX_BYTES if not max_bytes else int(max_bytes)
+    try:
+        with DoubaoCDP() as db:
+            db.connect()
+            cid = (conversation_id or "").strip()
+            if cid:
+                db.open_conversation(cid)
+            else:
+                cid = (db.current_conversation() or {}).get("conversation_id") or ""
+            if not cid:
+                raise CloudFetchError(
+                    "没拿到会话 ID：请传 conversation_id，或先切到要取文件的云电脑会话",
+                    reason="no_conversation")
+            env_text = db.current_env() or ""
+            if "云电脑" not in env_text:
+                return {
+                    "ok": False, "status": "not_cloud", "conversation_id": cid,
+                    "error": "当前会话不是云电脑环境（界面显示：%s）"
+                             % (env_text or "本地电脑"),
+                    "hint": "doubao_cloud_get 只对云电脑会话有效；"
+                            "本地会话的产物看 doubao_ask 返回的 artifacts",
+                }
+            st = db.task_state()
+            if st.get("working") and st.get("break_visible"):
+                return {
+                    "ok": False, "status": "running", "conversation_id": cid,
+                    "progress": st,
+                    "hint": "会话里还有任务在跑，先用 doubao_wait(conversation_id=...) "
+                            "等它跑完再取",
+                }
+            workdir = cloud_workdir(cid)
+
+            # ── 列目录 ──
+            raw_path = str(path or "").strip()
+            if not raw_path or raw_path.endswith("/"):
+                target_dir = resolve_cloud_path(raw_path, workdir) or workdir
+                if len(target_dir) > 1:
+                    target_dir = target_dir.rstrip("/")
+                tick("列云电脑目录：%s" % target_dir)
+                res = db.ask_until(list_prompt(target_dir), check=lambda t: False,
+                                   timeout=timeout, cancel_check=cancel)
+                ans = res.get("text") or ""
+                files = parse_list_output(ans)
+                if not files and looks_not_found(ans):
+                    return {
+                        "ok": False, "status": "not_found", "conversation_id": cid,
+                        "cloud_dir": target_dir,
+                        "error": "云端目录不存在或读不到：%s" % target_dir,
+                        "detail": ans[:300],
+                    }
+                return {
+                    "ok": True, "status": "done", "mode": "list",
+                    "conversation_id": cid,
+                    "cloud_dir": target_dir, "cloud_workdir": workdir,
+                    "count": len(files), "files": files,
+                    "note": None if files else "云端目录下没找到文件（目录为空，或沙箱已被回收）",
+                    "hint": "用 doubao_cloud_get(conversation_id=..., path=云端路径) 取某个文件",
+                }
+
+            # ── 取文件 ──
+            target = resolve_cloud_path(raw_path, workdir)
+            tick("问云端文件信息：%s" % target)
+
+            def _meta_ready(t):
+                m = parse_meta(t)
+                if m["size"] is not None and m["sha256"]:
+                    return True
+                if looks_not_found(t):
+                    raise CloudFetchError(
+                        "云端读不到这个文件：%s" % target, reason="not_found",
+                        detail={"answer": (t or "")[:300]},
+                        hint="先用 doubao_cloud_get(conversation_id=..., path='') 列目录看看路径；"
+                             "沙箱被回收后旧文件也会没了")
+                return False
+
+            meta_res = db.ask_until(meta_prompt(target), check=_meta_ready,
+                                    timeout=timeout, cancel_check=cancel)
+            meta_text = meta_res.get("text") or ""
+            meta = parse_meta(meta_text)
+            size, want_sha = meta["size"], meta["sha256"]
+            if size is None or not want_sha:
+                raise CloudFetchError(
+                    "云端没返回文件大小/sha256（可能路径是目录，或模型没照做）",
+                    reason="meta_failed", detail={"answer": meta_text[:300]})
+            if size > limit:
+                raise CloudFetchError(
+                    "文件 %d 字节，超过单次取回上限 %d 字节" % (size, limit),
+                    reason="too_big", detail={"size": size, "max_bytes": limit},
+                    hint="可以调大 max_bytes，或先在云端把文件压缩/拆小再取")
+
+            local_path = local_save_path(cid, target, dest)
+            os.makedirs(os.path.dirname(local_path), exist_ok=True)
+            if size == 0:
+                with open(local_path, "wb") as f:
+                    f.write(b"")
+                return {
+                    "ok": True, "status": "done", "mode": "get",
+                    "conversation_id": cid, "cloud_path": target,
+                    "local_path": local_path, "size": 0,
+                    "sha256": hashlib.sha256(b"").hexdigest(),
+                    "verified": True, "chunks": 0,
+                }
+
+            chunks = plan_chunks(size)
+            parts = []
+            for idx, (first, last) in enumerate(chunks, 1):
+                want = expected_chars(size, first, last)
+                tick("取第 %d/%d 段（共 %d 字节）" % (idx, len(chunks), size))
+                got = ""
+                last_text = ""
+                for attempt in range(2):
+                    res = db.ask_until(
+                        chunk_prompt(target, first, last),
+                        check=lambda t, want=want: len(extract_b64_answer(t, want)) >= want,
+                        timeout=timeout, cancel_check=cancel)
+                    last_text = res.get("text") or ""
+                    got = extract_b64_answer(last_text, want)
+                    if len(got) == want:
+                        break
+                if len(got) != want:
+                    raise CloudFetchError(
+                        "第 %d/%d 段没取全（要 %d 字符，拿到 %d 字符）"
+                        % (idx, len(chunks), want, len(got)),
+                        reason="chunk_failed",
+                        detail={"chunk": idx, "chunks": len(chunks),
+                                "want_chars": want, "got_chars": len(got),
+                                "answer": last_text[:200]})
+                parts.append(got)
+
+            raw = decode_b64("".join(parts))
+            if len(raw) != size:
+                raise CloudFetchError(
+                    "解出来的字节数不对：云端 %d 字节，拿到 %d 字节" % (size, len(raw)),
+                    reason="size_mismatch")
+            actual_sha = hashlib.sha256(raw).hexdigest()
+            if actual_sha != want_sha:
+                raise CloudFetchError(
+                    "sha256 校验不过（内容可能抄错或被截断）",
+                    reason="sha_mismatch",
+                    detail={"cloud_sha256": want_sha, "local_sha256": actual_sha})
+            with open(local_path, "wb") as f:
+                f.write(raw)
+            return {
+                "ok": True, "status": "done", "mode": "get",
+                "conversation_id": cid, "cloud_path": target,
+                "local_path": local_path, "size": size,
+                "sha256": actual_sha, "verified": True,
+                "chunks": len(chunks),
+            }
+    except CloudFetchError as e:
+        out = {"ok": False, "status": e.reason, "error": str(e)}
+        if e.detail:
+            out["detail"] = e.detail
+        if e.hint:
+            out["hint"] = e.hint
+        return out
+    except CancelledError:
+        raise
+    except NeedsChoice as e:
+        return {
+            "ok": False, "status": "awaiting_choice", "error": str(e),
+            "question": e.question, "choices": e.choices,
+            "multi": e.multi, "step": e.step,
+            "conversation_id": e.conversation_id,
+            "hint": "云端反问澄清了：用 doubao_choose 选一个，选完再重新调用 doubao_cloud_get",
+        }
+    except BlockedDialog as e:
+        return {
+            "ok": False, "status": "blocked", "error": str(e),
+            "dialog": e.dialog, "conversation_id": e.conversation_id,
+            "hint": "豆包界面上弹了对话框，没人点掉就没法继续。"
+                    "去客户端窗口把它处理掉，再重新调用 doubao_cloud_get",
+        }
+    except CDPError as e:
+        return {"ok": False, "error": str(e), "hint": _hint(), **_shot_note()}
+    except Exception as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint(), **_shot_note()}
+
+
 def tool_doubao_models() -> dict:
     try:
         with DoubaoCDP() as db:
@@ -799,6 +1045,7 @@ def _hint() -> str:
 # 串行靠锁，不靠单线程读循环——否则一个三分钟的 ask 会把整个服务堵死。
 CDP_TOOLS = {
     "doubao_ask", "doubao_ask_file",
+    "doubao_cloud_get",
     "doubao_conversations", "doubao_conversation", "doubao_models",
     "doubao_messages",
     "doubao_library",
@@ -815,6 +1062,10 @@ DISPATCH = {
     "doubao_ask_file": lambda a, c=None: tool_doubao_ask_file(
         a.get("question", ""), a.get("path", ""), int(a.get("timeout", 600)),
         a.get("conversation_id", ""), c),
+    "doubao_cloud_get": lambda a, c=None: tool_doubao_cloud_get(
+        a.get("conversation_id", ""), a.get("path", ""), a.get("dest", ""),
+        int(a.get("timeout", 240)),
+        int(a["max_bytes"]) if a.get("max_bytes") is not None else None, c),
     "doubao_conversations": lambda a, c=None: tool_doubao_conversations(
         int(a.get("limit", 20)), a.get("keyword", "")),
     "doubao_conversation": lambda a, c=None: tool_doubao_conversation(),

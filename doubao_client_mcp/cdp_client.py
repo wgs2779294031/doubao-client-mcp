@@ -2456,6 +2456,79 @@ class DoubaoCDP:
             progress=state, artifacts=arts,
             conversation_id=cid, answer=best_text)
 
+    def ask_until(self, question: str, check, timeout: int = 240,
+                  poll: float = 2.0, stable_seconds: float = 15.0,
+                  cancel_check=None) -> dict:
+        """发一条消息，等回复正文满足 check(text) 就立刻返回。
+
+        给「云电脑取文件」这类有明确预期内容的追问用：内容够不够、对不对由
+        check 判，不靠界面上的计时器。云电脑消息头上会挂「已处理 X 分 X 秒」，
+        ask() 里按 working 判「是否跑完」那套可能一直被它骗着。
+
+        check(text) 返回 True 即算拿到；check 里抛异常会原样传出去（快速失败，
+        比如文件不存在就不用干等到超时）。
+
+        返回 {"ok": bool, "text": str, "seconds": float, "reason": ""|"stable"|"timeout"}
+          ok=False 的两种情形：timeout 超时；stable 正文已经 stable_seconds 没变了
+          但 check 仍不成立（多半是模型没照做/输出被截断，调用方决定要不要重问）。
+        中途遇到选项面板 / 模态弹窗照旧抛 NeedsChoice / BlockedDialog。
+        """
+        if not self.ws:
+            self.connect()
+        start = time.time()
+        self._compose_and_send(question)
+        seen = False
+        resent = False
+        last_text = ""
+        stable_since = None
+        while time.time() - start < timeout:
+            time.sleep(poll)
+            if cancel_check and cancel_check():
+                raise CancelledError("请求被调用方取消")
+            text, seen_now = self._pick_answer(self._nodes(), question)
+            seen = seen or seen_now
+            if not seen and not resent and time.time() - start >= 12:
+                # 和 ask() 同款兜底：发出去十几秒还看不到本轮提问气泡，补发一次
+                resent = True
+                try:
+                    self._clear_input()
+                except Exception:
+                    pass
+                self._compose_and_send(question)
+                continue
+            panel = self.choices()
+            if panel and panel.get("choices"):
+                try:
+                    cid = self.current_conversation().get("conversation_id") or ""
+                except Exception:
+                    cid = ""
+                raise NeedsChoice(
+                    "工作模式弹出了选项面板，需要先选一个才继续",
+                    question=panel.get("question", ""),
+                    choices=panel["choices"], conversation_id=cid,
+                    multi=panel.get("multi", False), step=panel.get("step", ""))
+            dlg = self.blocking_dialog()
+            if dlg:
+                try:
+                    cid = self.current_conversation().get("conversation_id") or ""
+                except Exception:
+                    cid = ""
+                raise BlockedDialog(
+                    "界面上有弹窗挡着：%s" % (dlg.get("text") or "")[:80],
+                    dialog=dlg, conversation_id=cid)
+            if seen and text and check(text):
+                return {"ok": True, "text": text,
+                        "seconds": round(time.time() - start, 1), "reason": ""}
+            if text != last_text:
+                last_text = text
+                stable_since = time.time()
+            elif text and stable_since is not None and \
+                    time.time() - stable_since >= stable_seconds:
+                return {"ok": False, "text": text,
+                        "seconds": round(time.time() - start, 1), "reason": "stable"}
+        return {"ok": False, "text": last_text,
+                "seconds": round(time.time() - start, 1), "reason": "timeout"}
+
     _PICK_JS = """
     const pick = () => {
       const bad = ['message-list', 'message_action_bar'];

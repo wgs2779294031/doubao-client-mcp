@@ -19,6 +19,7 @@ SERVER = os.path.join(ROOT, "server.py")
 EXPECTED_TOOLS = {
     "doubao_ask",
     "doubao_ask_file",
+    "doubao_cloud_get",
     "doubao_conversations",
     "doubao_conversation",
     "doubao_messages",

@@ -21,6 +21,7 @@
 - `doubao_choose(choice)` — 它反问澄清、弹出选项面板时，选一个继续（支持多选和「第 3/4 题」问卷）
 - `doubao_models()` — 列客户端模型菜单里的可选模型（实测 17 个，含价格倍率）
 - `doubao_ask_file(question, path)` — 传本地路径，豆包自己去读文件或目录（实测 3–5 分钟）
+- `doubao_cloud_get(conversation_id?, path?, dest?)` — 取回云电脑会话里的产物文件（base64 贴回正文、分块搬运、sha256 校验），`path` 留空则先列云端目录
 - `doubao_conversations(limit, keyword?)` — 列出侧边栏会话（标题 + ID），拿 ID 去接续对话
 - `doubao_conversation()` — 当前打开的是哪个会话
 - `doubao_status()` / `doubao_launch()` — 健康检查与冷启动
@@ -54,7 +55,7 @@
 | 上传附件 | ✅ `files` 参数，走隐藏的 file input 直接赋值，实测 md/pdf/图片能挂上并被读到内容 |
 | 切模型 | ✅ `model` 参数，按前缀匹配菜单项；选不中直接报错。**按会话生效**，不动你其他会话 |
 | 深度思考 / 推理强度 | 🟡 同一菜单里的「推理强度 最高/高」是会话设置，暂未做参数 |
-| 执行环境 | ✅ `env`：本地电脑 / 云电脑 / 设备名。云电脑**已真切**：胶囊 1.7 秒切过去，任务真在云端跑（`pwd` 实测返回 `/home/user/Doubao/chats/<会话ID>`）；但云端产物本工具取不回来，见下方限制 |
+| 执行环境 | ✅ `env`：本地电脑 / 云电脑 / 设备名。云电脑**已真切**：胶囊 1.7 秒切过去，任务真在云端跑（`pwd` 实测返回 `/home/user/Doubao/chats/<会话ID>`）；云端产物用 `doubao_cloud_get` 取回（先列目录、再分块 base64 搬运、sha256 校验） |
 | 文件与联网权限 | ✅ `permission`：始终询问 / 按需确认 / 全部允许，实测切换并回读校验 |
 | 项目归属 | ✅ `project`：按名字前缀匹配侧边栏项目 |
 | 联网开关 | ❌ 完全跟随客户端当前设置 |
@@ -228,7 +229,7 @@ python server.py --call doubao_ask \
 | 工作模式会反问 | 会弹选项面板要求先选。`ask` 返回 `status=awaiting_choice` + 选项列表（含单选/多选、第几题），用 `doubao_choose` 选，不会干等到超时 |
 | 长任务超时 | 工作模式常见 3–6 分钟且聊天区可能一直没有正文。超时不再当作失败：返回 `status=running` + `progress` + `conversation_id`，可接 `doubao_wait` 继续等 |
 | 富内容不回传 | 回复里的图片/卡片拿不到；只有工作模式落盘的文件能靠路径回传 |
-| 云电脑产物取不回 | 云端文件在 `/home/user/Doubao/chats/<会话ID>`，不在本机磁盘上，所以 `artifacts` 是空的。返回里带 `cloud_workdir` 告诉你云端目录，要取文件得在会话的终端/文件面板里下载 |
+| 云电脑产物靠「对话搬运」 | 云端文件不在本机，`artifacts` 是空的；用 `doubao_cloud_get` 让豆包在云端终端把文件 `base64` 贴回正文再落地（默认存 `~/Doubao/cloud/<会话ID>/`）。限制：默认单文件上限 200KB（`max_bytes`），越大越慢（每段 120 行 ≈6.8KB 一次追问）；只认文件，目录要自己列出来后逐个取；云端沙箱闲置会被回收（隔夜实测文件就没了），过期取不到回 `status=not_found` |
 | 响应慢 | 每请求至少 10 秒，读目录/分析图片实测 3–5 分钟 |
 | 界面会动 | 调用时能看到真实的 UI 操作；指定会话会把你正在看的窗口切走 |
 | 版本敏感 | 元素选择器基于豆包 2.37.18 中文界面，大改版可能失效 |
@@ -330,6 +331,47 @@ Input.dispatchKeyEvent(key='Enter')
   `wait_for_answer` 收齐 206 字正文，接着再问一句「只回复两个字：正常」20 秒返回「正常」。
   新增 `tests/test_resilience.py`（23 条，不需客户端）。
 
+### 云电脑产物取回（v1.15.0）
+
+云电脑会话的沙箱在云端，本机看不到它的文件系统，`artifacts` 永远为空。
+v1.15.0 起新增 `doubao_cloud_get`：在**同一个云会话**里追问云端终端，让它把文件
+`base64` 贴回聊天正文，再从回复里抠出来、拼接、解码、`sha256` 校验、落盘
+（默认 `~/Doubao/cloud/<会话ID>/<文件名>`）。
+
+- 列目录：`path` 留空（或 `/` 结尾）→ 追问 `find '<dir>' -type f -printf '%s %p\n'`，解析出大小+路径
+- 取文件：先 `wc -c '<p>'; sha256sum '<p>'` 拿 `size` 和 `sha256`，再按 **120 行一段**
+  （`base64 '<p>' | sed -n 'a,bp'`，每段 9120 字符）逐段要；每段最多试 2 次；
+  拼接后先比长度、再比 sha256，都对上才返回 `verified: true`
+- 路径：绝对路径，或相对云电脑工作目录 `/home/user/Doubao/chats/<会话ID>`（`~/` 展开为 `/home/user/`）
+
+实测踩出来的四个坑：
+
+1. **不能用普通的 `ask()` 等取回回复**：它的完成判据看界面上的计时器/「正文多久没变」，
+   云端消息头上残留着旧的「已处理 X 分 X 秒」，长 base64 贴到一半停几秒就被当成结束
+   （实测一条回复只读到 95 字符就返回了）。所以新增 `DoubaoCDP.ask_until(question, check)`：
+   **按「正文是否已经达到预期字符数」判完成**，15 秒正文不变且没达标才放弃。
+2. **`base64 -w0`（挤成一行）不可用**：让模型贴 2 万字符的单行输出，它循环重复到
+   18 万字符还停不下来（前 1.2 万字符倒是正确的）。只用默认 76 列换行的输出，模型能逐行照抄；
+   抄多了也不怕——截前「本段应得字符数」个字符正好是正确内容。
+3. **单条回复装不下 ~8 万字符**：5.98 万字节的文件 base64 后 79,736 字符（1,050 行），
+   模型明确说「超过单条回复的输出上限」→ 必须分块（120 行一段，9 段）。
+4. **云端沙箱闲置会被回收**：隔夜再追问 `/tmp/v116/*` 全部 `No such file or directory`。
+   取不到时返回 `status: "not_found"`，`hint` 提醒先列目录、沙箱回收后旧文件也没了。
+
+真机验证（2026-12-27 ~ 28，云会话全新建立）：
+
+| 操作 | 结果 | 耗时 |
+|---|---|---|
+| 列工作目录 | 4 个文件（大小+路径） | 26–28 秒 |
+| 取 `small.txt`（10B） | 校验通过，`hello-v116` | 15 秒 |
+| 取 `bin.dat`（600B 二进制） | 校验通过 | 21 秒 |
+| 取 `huge.txt`（59,800B → 9 段，相对路径） | 校验通过，`verified: true`，字节/ sha256 一致 | 949 秒（约 16 分钟） |
+| 取不存在的文件 | `status: not_found` + 云端原话 | 11–20 秒 |
+
+新增 `tests/test_cloud_fetch.py`（64 条，纯函数，不需客户端）：分块规划、base64 抠取/截断、
+整轮往返（分块 → 重复内容 → 截取 → 拼接 → 解码 → sha256 一致）、`wc -c`+`sha256sum` 解析、
+`find` 列表解析、路径规整、提示词。
+
 ### 窗口最小化（后台）还能用吗
 
 能，实测（2026-12-27）：
@@ -402,7 +444,8 @@ mtime 晚于本次任务开始时间（留 120 秒容差），否则会把面板
 .
 ├─ doubao_client_mcp/     Python 包（pip 安装的就是它）
 │  ├─ server.py           MCP 服务端（手写 JSON-RPC over stdio）
-│  └─ cdp_client.py       CDP 客户端
+│  ├─ cdp_client.py       CDP 客户端
+│  └─ cloud_fetch.py      云电脑产物取回的纯函数（分块规划 / base64 抠取 / 输出解析）
 ├─ server.py              兼容入口（旧 mcp 配置里的路径仍可用）
 ├─ cdp_client.py          兼容入口
 ├─ pyproject.toml         打包配置（PyPI: doubao-client-mcp）
@@ -419,6 +462,9 @@ mtime 晚于本次任务开始时间（留 120 秒容差），否则会把面板
 ├─ .github/workflows/     CI（协议测试 + 脱敏自检）
 └─ tests/
    ├─ test_mcp_stdio.py   协议冒烟测试（有断言，可进 CI）
+   ├─ test_cloud.py       云电脑工作目录拼接用例
+   ├─ test_cloud_fetch.py 云电脑产物取回的纯函数用例（64 条）
+   ├─ test_resilience.py  健康自检 / 弹窗识别 / 截图回落（23 条）
    ├─ test_extract.py     回复文本清洗用例
    ├─ test_select.py      回复节点选取用例
    └─ test_e2e.py         端到端测试（需 DOUBAO_E2E=1 才真发消息）
@@ -442,6 +488,26 @@ mtime 晚于本次任务开始时间（留 120 秒容差），否则会把面板
   正确返回"收到"，且 `conversation_id` 与请求一致（未串到其他会话）
 
 ## 变更记录
+
+**2026-12-28 · v1.15.0 云电脑产物取回**
+
+- 新增 `doubao_cloud_get(conversation_id?, path?, dest?, timeout?, max_bytes?)`：把云电脑（`env="cloud"`）
+  会话的沙箱产物取回本地。`path` 留空先列云端目录（`find -printf '%s %p'`）；给文件路径则先
+  `wc -c` + `sha256sum` 拿大小和校验和，再按 120 行一段追问 `base64 | sed -n 'a,bp'`，
+  每段截前「应得字符数」→ 拼接 → 解码 → 长度 + sha256 双重校验 → 存
+  `~/Doubao/cloud/<会话ID>/<文件名>`（`dest` 可改保存目录，`max_bytes` 默认 200000）。
+- 新增 `DoubaoCDP.ask_until(question, check, ...)`：按「正文是否已达到预期」判完成，
+  不看界面计时器——云电脑消息头残留的「已处理 X 分 X 秒」会把普通 `ask()` 的等待判据骗到提前返回。
+- 新增模块 `doubao_client_mcp/cloud_fetch.py`（分块规划、base64 抠取/截断、`wc -c`+`sha256sum` 解析、
+  `find` 列表解析、路径规整、提示词，全部纯函数）。
+- 实测（云会话）：列目录 26–28 秒；取 10B 文本 15–17 秒、600B 二进制 21 秒；59,800B 大文件
+  分 9 段约 16 分钟（949 秒）校验通过（bytes 一致 + sha256 一致）；不存在的文件回
+  `status=not_found` + 云端原话（11–20 秒）。
+  云端沙箱闲置会被回收：隔夜实测 `/tmp/v116/*` 全没了，取不到就回 not_found 并提示先列目录。
+- 踩坑：`base64 -w0` 单行输出时模型会循环重复贴到十几万字符不可用；单条回复装不下 ~8 万字符；
+  只认默认 76 列换行的 base64 + 分块。
+- 新增 `tests/test_cloud_fetch.py`（64 条）；`tests/test_mcp_stdio.py` 工具清单加 `doubao_cloud_get`。
+- 版本号 1.14.0 → 1.15.0。
 
 **2026-12-27 · v1.14.0 故障自检与恢复**
 

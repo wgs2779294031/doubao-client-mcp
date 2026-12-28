@@ -10,6 +10,7 @@ from doubao_client_mcp.server import (  # noqa: F401
     cli,
     tool_doubao_ask,
     tool_doubao_ask_file,
+    tool_doubao_cloud_get,
     tool_doubao_conversations,
     tool_doubao_conversation,
     tool_doubao_status,

@@ -79,10 +79,12 @@ md、代码等）。和 `ask_file` 的区别：这是**真的把文件发进对�
 只收本次任务开始之后落盘的文件，面板上残留的旧产物和别的会话当天写的文件都不算。
 要接着处理产物，直接拿这个路径。
 
-**云电脑的产物拿不回来**：云端工作目录是 `/home/user/Doubao/chats/<会话ID>`
+**云电脑的产物用 `doubao_cloud_get` 取回**：云端工作目录是 `/home/user/Doubao/chats/<会话ID>`
 （比本地少一层日期），文件在豆包那边、不在本机磁盘，所以 `artifacts` 一定是空的。
-返回值里 `cloud_workdir` 给出云端目录，`note` 也会写明；真要取文件，得在会话的
-终端/文件面板里下载，别指望 `artifacts`。
+返回值里 `cloud_workdir` 给出云端目录，`note` 也会写明。取文件用
+`doubao_cloud_get(conversation_id=..., path=...)`：它在这个云会话里追问云端终端，
+让豆包把文件 `base64` 贴回正文，本地解码、校验 sha256 后存到 `~/Doubao/cloud/<会话ID>/<文件名>`。
+`path` 留空先列云端目录。注意云端沙箱闲置会被回收，隔夜旧文件可能已经没了（返回 `status: not_found`）。
 
 **长任务**：工作模式常见 3–6 分钟，而且聊天区可能一直没正文（它把结果直接写进文件）。
 `ask` 超时不会报失败，而是返回 `{"ok": false, "status": "running", "progress": …, "conversation_id": …}`；
@@ -142,6 +144,22 @@ CDP 连接要是半路断了，只读调用会自动重连重试一次，不用�
 - 支持目录（会列出并逐个分析）
 - 支持单个文件
 - 图片、PDF、Word、Excel、代码都能读
+
+### doubao_cloud_get
+
+```json
+{"conversation_id": "云电脑会话 ID（可省，用当前会话）", "path": "云端文件路径；留空则列目录", "dest": "可选，本地保存目录", "timeout": 240, "max_bytes": 200000}
+```
+
+取回云电脑（`env="cloud"`）会话里的产物文件。只能在云电脑会话里用：本地会话返回 `status: not_cloud`。
+
+- `path` 留空（或以 `/` 结尾）→ 列云端目录，返回 `files: [{size, path}, ...]`
+- `path` 给文件（绝对路径，或相对云电脑工作目录 `/home/user/Doubao/chats/<会话ID>`）→
+  取回并校验，返回 `local_path` / `size` / `sha256` / `verified: true` / `chunks`
+- 默认存 `~/Doubao/cloud/<会话ID>/<文件名>`，`dest` 可指定保存目录
+- 小文件一条追问（约 15–60 秒）；大文件按 120 行一段逐段要（每段约 6.8KB、约 1.5–2 分钟，59.8KB 实测 9 段约 16 分钟），默认上限 200KB（`max_bytes`）
+- 沙箱闲置会被回收：过期取不到回 `status: not_found`，需要在云端重新生成文件
+- 云端任务还在跑时返回 `status: running`；它反问澄清时返回 `awaiting_choice`，用 `doubao_choose` 选完再重试
 
 ### doubao_choose
 
@@ -252,6 +270,7 @@ doubao_status()  →  usable: true
 | 工作模式会反问 | 需求太笼统时它会反问澄清，`ask`/`wait` 会返回 `status=awaiting_choice` + 选项，用 `doubao_choose` 选 |
 | 模态弹窗挡路 | 登录失效、确认框这类弹窗出现时返回 `status=blocked` + `dialog`，得人去客户端点掉，再 `doubao_wait` 接着等 |
 | 工具排队 | 协议层可并发（长任务不再堵住 tools/list），但豆包窗口只有一个，多个 ask 的界面动作仍排队 |
+| 云电脑产物取回慢 | 靠「对话搬运」：列目录约 30 秒，文件按每段 6.8KB 逐段追问，越大越慢；默认单文件 200KB 上限；沙箱回收后旧文件取不到（`not_found`） |
 | 响应慢 | 每个请求至少 10 秒，复杂任务数分钟 |
 | 界面会动 | 调用时能看到输入框被填入、消息发送，这是真实的 UI 操作 |
 | 依赖中文界面 | 元素选择器基于当前界面结构，豆包大改版可能需要更新 |
@@ -277,6 +296,7 @@ doubao_status()  →  usable: true
 ```
 server.py        MCP 服务端（手写 JSON-RPC over stdio，无第三方依赖）
 cdp_client.py    CDP 客户端（连接、发消息、读回复）
+cloud_fetch.py   云电脑产物取回的纯函数（分块规划 / base64 抠取 / 输出解析）
 tests/           协议冒烟 + 选取/清洗用例
 mcp.local.json   MCP 注册配置（install.py 生成）
 ```
