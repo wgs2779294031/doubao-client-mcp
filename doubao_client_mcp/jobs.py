@@ -1,0 +1,122 @@
+"""Durable handles for explicit background tasks. No daemon or stored prompts."""
+import hashlib
+import json
+import time
+import uuid
+from contextlib import contextmanager
+
+from .runtime import database, port_number
+
+FINAL = {"done", "cancelled", "failed"}
+
+
+@contextmanager
+def _store():
+    with database() as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS jobs (
+            id TEXT PRIMARY KEY, port INTEGER NOT NULL, client_key TEXT,
+            digest TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL,
+            cid TEXT, status TEXT NOT NULL, context TEXT NOT NULL, result TEXT NOT NULL,
+            UNIQUE(port, client_key))""")
+        conn.execute("CREATE INDEX IF NOT EXISTS by_conversation ON jobs(port,cid,updated)")
+        yield conn
+
+
+def _read(row):
+    return Job(row["id"], row["client_key"], json.loads(row["context"]),
+               json.loads(row["result"]))
+
+
+class Job:
+    def __init__(self, handle, key, context, result):
+        self.id = handle
+        self.key = key
+        self.context = context
+        self.result = result
+
+    @property
+    def cid(self):
+        return self.context.get("conversation_id") or self.result.get("conversation_id", "")
+
+    def view(self):
+        out = dict(self.result, task_id=self.id, port=port_number(), conversation_id=self.cid)
+        if self.key:
+            out["request_id"] = self.key
+        return out
+
+    def update(self, context, result=None):
+        self.context = context
+        if result is not None:
+            self.result = result
+        elif context.get("confirmed") and self.result.get("status") == "dispatching":
+            self.result = dict(ok=True, status="running")
+        status = self.result["status"]
+        if status in FINAL:
+            self.context = {k: context[k] for k in ("conversation_id", "question_id", "answer_id")
+                            if context.get(k)}
+        with _store() as db:
+            db.execute("UPDATE jobs SET updated=?,cid=?,status=?,context=?,result=? "
+                       "WHERE id=? AND port=?", (time.time(), self.cid, status,
+                       json.dumps(self.context, ensure_ascii=False),
+                       json.dumps(self.result, ensure_ascii=False), self.id, port_number()))
+        return self.view()
+
+
+def reserve(arguments, request_id=""):
+    """Reserve before any input. A repeated key never sends again."""
+    digest = hashlib.sha256(json.dumps(arguments, sort_keys=True).encode("utf8")).hexdigest()
+    key = request_id or None
+    now = time.time()
+    job = Job(uuid.uuid4().hex, key, {}, dict(ok=True, status="dispatching"))
+    with _store() as db:
+        inserted = db.execute("INSERT OR IGNORE INTO jobs VALUES(?,?,?,?,?,?,?,?,?,?)",
+                              (job.id, port_number(), key, digest, now, now, "", "dispatching",
+                               "{}", json.dumps(job.result)))
+        if inserted.rowcount == 1:
+            return job, True
+        row = db.execute("SELECT * FROM jobs WHERE port=? AND client_key=?",
+                         (port_number(), key)).fetchone()
+        if not row or row["digest"] != digest:
+            raise ValueError("request_id 对应另一份任务参数，请使用新的请求号")
+        return _read(row), False
+
+
+def get(task_id):
+    with _store() as db:
+        row = db.execute("SELECT * FROM jobs WHERE port=? AND id=?",
+                         (port_number(), task_id)).fetchone()
+    if not row:
+        raise ValueError("当前实例找不到这个任务号")
+    return _read(row)
+
+
+def active(cid):
+    if not cid:
+        return None
+    with _store() as db:
+        row = db.execute("SELECT * FROM jobs WHERE port=? AND cid=? "
+                         "AND status NOT IN ('done','cancelled','failed') "
+                         "ORDER BY updated DESC LIMIT 1", (port_number(), cid)).fetchone()
+        return _read(row) if row else None
+
+
+def listing(limit=30, status=""):
+    with _store() as db:
+        rows = db.execute("SELECT id AS task_id,client_key AS request_id,cid AS conversation_id,"
+                          "status,created,updated FROM jobs WHERE port=? AND (?='' OR status=?) "
+                          "ORDER BY updated DESC LIMIT ?", (port_number(),status,status,max(0,int(limit))))
+        return dict(ok=True, port=port_number(), tasks=[dict(r) for r in rows])
+
+
+def forget(task_id):
+    """Delete one local record only. No action on the Doubao account."""
+    with _store() as db:
+        row = db.execute("SELECT cid,context FROM jobs WHERE port=? AND id=?",
+                         (port_number(),task_id)).fetchone()
+        if row and row["cid"]:
+            pending = db.execute("SELECT context FROM turns WHERE port=? AND cid=?",
+                                 (port_number(),row["cid"])).fetchone()
+            if pending and json.loads(pending[0]).get("task_id") == task_id:
+                db.execute("DELETE FROM turns WHERE port=? AND cid=?", (port_number(),row["cid"]))
+        db.execute("DELETE FROM jobs WHERE port=? AND id=?", (port_number(),task_id))
+    return dict(ok=True, forgotten=bool(row), task_id=task_id)

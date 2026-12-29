@@ -37,6 +37,7 @@ from .cdp_client import (DoubaoCDP, CDPError, CancelledError, StillRunning,
 from . import __version__ as SERVER_VERSION
 from .cloud_fetch import CloudFetchError
 from .cloud_transfer import transfer
+from . import jobs, turn, instances
 from .runtime import load_turn, save_turn, window_lock, port_number
 
 # Only legacy versions use initialize. Modern requests negotiate per request.
@@ -419,6 +420,38 @@ _SCHEMAS["doubao_ask_file"]["conversation_id"] = _CID
 _SCHEMAS["doubao_choose"].update(conversation_id=_CID, panel_id={
     "type": "string", "description": "上一轮返回的题目标识，防止误选另一道题"})
 
+def _register(name, description, properties, required=()):
+    schema = {"type": "object", "properties": properties}
+    if required:
+        schema["required"] = list(required)
+    TOOLS.append({"name": name, "description": description, "inputSchema": schema})
+    _SCHEMAS[name] = properties
+
+
+_TID = {"type": "string", "description": "后台任务 ID，可在重启后使用"}
+_REQUEST = {"type": "string", "description": "调用方请求号。相同请求号只派发一次"}
+_BACKGROUND = {"type": "boolean", "default": False,
+               "description": "确认发送后立即返回任务 ID。任务状态和结果保存在本机，可续等或清除。"}
+for _name in ("doubao_ask", "doubao_ask_file"):
+    _SCHEMAS[_name].update(background=_BACKGROUND, request_id=_REQUEST)
+for _name in ("doubao_wait", "doubao_choose"):
+    _SCHEMAS[_name]["task_id"] = _TID
+_SCHEMAS["doubao_launch"]["isolated"] = {"type": "boolean", "default": False,
+    "description": "显式创建独立的用户目录，需要单独登录。请设置独立端口及 DOUBAO_ISOLATED=1。"}
+_register("doubao_tasks", "列出本机已登记的后台任务，不切换窗口，不读取对话正文。",
+          {"limit": {"type": "integer", "default": 30}, "status": {"type": "string"}})
+_register("doubao_task", "读取已保存的任务。refresh 回到原会话收取进度或结果，cancel 尝试停止本轮，"
+          "forget 仅清除本机任务记录和请求号，不停止或删除豆包会话。",
+          {"task_id": _TID, "action": {"type": "string", "default": "get",
+           "enum": ["get", "refresh", "cancel", "forget"]},
+           "timeout": {"type": "integer", "default": 8}}, ["task_id"])
+_register("doubao_batch", "串行操作同一窗口，分别派发多个后台任务。按原顺序返回任务号，"
+          "可用任务号分别续等。需要为每个任务提供 question。",
+          {"tasks": {"type": "array", "minItems": 1, "items": {"type": "object",
+                     "properties": _SCHEMAS["doubao_ask"], "required": ["question"]}},
+           "request_id": _REQUEST}, ["tasks"])
+
+
 def client():
     port = port_number()
     return DoubaoCDP() if port == DEFAULT_CDP_PORT else DoubaoCDP(port=port)
@@ -467,18 +500,36 @@ def _pending(exc, cid=""):
     return dict(ok=False, status="error", error=str(exc), conversation_id=cid, **_shot_note())
 
 
-def _turn(operation, cid="", restore=False, resume=False):
+def _turn(operation, cid="", restore=False, resume=False, job=None, task_id=""):
     """Share one lifecycle for ask, wait and choose, including recovery metadata."""
     try:
+        if task_id:
+            job = jobs.get(task_id)
+            if cid and cid != job.cid:
+                raise ValueError("任务与会话 ID 不匹配")
+            if job.result["status"] in jobs.FINAL:
+                return job.view()
+            if not job.cid or not job.context.get("confirmed"):
+                return dict(job.view(), hint="尚未确认原任务，请核对记录后再决定下一步")
+            cid = job.cid
         with client() as db:
             previous = (db.current_conversation().get("conversation_id") if restore else "")
             if resume and not cid:
                 cid = db.current_conversation().get("conversation_id") or ""
-            ctx = load_turn(cid) if resume else {}
+            if resume and not job:
+                job = jobs.active(cid)
+            ctx = job.context if job else load_turn(cid) if resume else {}
+            if job:
+                ctx["task_id"] = job.id
             if cid:
                 ctx["conversation_id"] = cid
             db.turn_context = ctx
-            db.on_turn_update = lambda: save_turn(db.turn_context)
+            def persist():
+                if job:
+                    job.update(db.turn_context)
+                else:
+                    save_turn(db.turn_context)
+            db.on_turn_update = persist
             try:
                 try:
                     result = operation(db, cid)
@@ -507,8 +558,12 @@ def _turn(operation, cid="", restore=False, resume=False):
                 arts = result.get("artifacts") or []
                 dirs = {os.path.dirname(a["path"]) for a in arts}
                 result["artifact_dir"] = dirs.pop() if len(dirs) == 1 else None
-                save_turn(context, done=result["status"] == "done")
-                return result
+                if not job:
+                    save_turn(context, done=result["status"] == "done")
+                for field in ("question_id", "answer_id"):
+                    if context.get(field):
+                        result[field] = context[field]
+                return job.update(context, result) if job else result
             finally:
                 if previous:
                     try:
@@ -521,19 +576,39 @@ def _turn(operation, cid="", restore=False, resume=False):
     except CancelledError:
         raise
     except Exception as exc:
-        return _pending(exc, cid)
+        error = _pending(exc, cid)
+        if job and not resume:
+            error["status"] = "send_unknown" if job.context.get("started_at") else "failed"
+            return job.update(job.context, error)
+        if job:
+            error.update(task_id=job.id)
+        return error
 
 
 def tool_doubao_ask(question: str, timeout: int = 300,
                     conversation_id: str = "", cancel=None,
                     mode: str = "work", model: str = "", files=None,
                     env: str = "", permission: str = "", project: str = "",
-                    restore: bool = False) -> dict:
+                    restore: bool = False, background=False, request_id="") -> dict:
     if not question.strip():
         return {"ok": False, "error": "请填写问题"}
+    job = None
+    if background or request_id:
+        parameters = dict(question=question, conversation_id=conversation_id, mode=mode,
+                          model=model, files=files, env=env, permission=permission, project=project)
+        job, fresh = jobs.reserve(parameters, request_id)
+        if not fresh:
+            return job.view()
+    if conversation_id:
+        pending = jobs.active(conversation_id)
+        if pending:
+            error = dict(ok=False, status="failed", error="这个会话已有待收取的任务",
+                         pending_task_id=pending.id)
+            return job.update({},error) if job else error
+
     def ask(db, cid):
         _progress({"phase": "正在发送"})
-        answer = db.ask(question, timeout=timeout, conversation_id=cid or None,
+        answer = db.ask(question, timeout=0 if background else timeout, conversation_id=cid or None,
                         cancel_check=cancel, mode=None if cid else mode,
                         model=model or None, files=files or None, env=env or None,
                         permission=permission or None, project=project or None,
@@ -550,18 +625,18 @@ def tool_doubao_ask(question: str, timeout: int = 300,
                     attachments=getattr(db, "last_attachments", None),
                     permission=getattr(db, "last_permission", None),
                     project=getattr(db, "last_project", None))
-    return _turn(ask, conversation_id, restore)
+    return _turn(ask, conversation_id, restore, job=job)
 
 
-def tool_doubao_wait(conversation_id: str = "", timeout: int = 600, cancel=None) -> dict:
+def tool_doubao_wait(conversation_id: str = "", timeout: int = 600, cancel=None, task_id="") -> dict:
     def wait(db, cid):
         return db.wait_for_answer(conversation_id=cid or None, timeout=timeout,
                                   on_progress=_progress, cancel_check=cancel)
-    return _turn(wait, conversation_id, resume=True)
+    return _turn(wait, conversation_id, resume=True, task_id=task_id)
 
 
 def tool_doubao_choose(choice: str = "", timeout: int = 300, choices=None,
-                       conversation_id="", panel_id="", cancel=None) -> dict:
+                       conversation_id="", panel_id="", cancel=None, task_id="") -> dict:
     if not choices and not choice:
         return {"ok": False, "error": "请传入 choice 或 choices"}
     def choose(db, cid):
@@ -588,7 +663,7 @@ def tool_doubao_choose(choice: str = "", timeout: int = 300, choices=None,
             r = db._wait_reply(timeout=timeout, on_progress=_progress, cancel_check=cancel)
         return dict(choice="｜".join("%s(%s)" % (p["picked"], p["mode"]) for p in picked),
                     answer=r["answer"], artifacts=r["artifacts"])
-    return _turn(choose, conversation_id, resume=True)
+    return _turn(choose, conversation_id, resume=True, task_id=task_id)
 
 
 def tool_doubao_conversations(limit: int = 20, keyword: str = "") -> dict:
@@ -646,12 +721,12 @@ def tool_doubao_library(kind: str = "workbench", limit: int = 30,
 
 
 def tool_doubao_ask_file(question: str, path: str, timeout: int = 600,
-                         conversation_id: str = "", cancel=None) -> dict:
+                         conversation_id: str = "", cancel=None, background=False, request_id="") -> dict:
     if not os.path.exists(path):
         return {"ok": False, "error": f"路径不存在: {path}"}
     prompt = f"请读取这个本地路径：{os.path.abspath(path)}\n\n{question}"
     result = tool_doubao_ask(prompt, timeout, conversation_id, cancel,
-                              mode="work", env="local")
+                              mode="work", env="local", background=background, request_id=request_id)
     return dict(result, path=path)
 
 
@@ -710,23 +785,62 @@ def tool_doubao_status() -> dict:
     return st
 
 
-def tool_doubao_launch(port: int = DEFAULT_CDP_PORT) -> dict:
-    if DoubaoCDP(port=port).is_alive():
-        return {"ok": True, "msg": "CDP 已在运行", "port": port}
-    try:
-        subprocess.Popen(
-            [CLIENT_EXE, f"--remote-debugging-port={port}"],
-            creationflags=0x00000008,
-        )
-        # 等它起来
-        for _ in range(30):
-            time.sleep(1)
-            if DoubaoCDP(port=port).is_alive():
-                time.sleep(8)
-                return {"ok": True, "msg": "已启动", "port": port}
-        return {"ok": False, "error": "启动后 CDP 仍未就绪，可能客户端已在运行但没开调试端口"}
-    except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+def tool_doubao_launch(port=None, isolated=False, cancel=None):
+    return instances.launch(port, isolated=isolated, cancel=cancel)
+
+
+def tool_doubao_task(task_id, action="get", timeout=8, cancel=None):
+    """Cached reads never touch the UI. A refresh observes one verified turn."""
+    if action == "forget":
+        return jobs.forget(task_id)
+    job = jobs.get(task_id)
+    if action == "get" or job.result["status"] in jobs.FINAL:
+        return job.view()
+    if not job.cid or not job.context.get("confirmed"):
+        return dict(job.view(), hint="尚未确认发送，先检查会话记录，不要重复派发")
+    if action == "refresh":
+        return tool_doubao_wait(timeout=timeout, task_id=task_id, cancel=cancel)
+    if action == "cancel":
+        with client() as db:
+            db.open_conversation(job.cid)
+            db._checked_conversation(job.cid)
+            if not turn.observe(job.context, db._nodes())[0] or not db.task_state().get("break_visible"):
+                return dict(job.view(), stopped=False, hint="没有确认本轮正在生成，未点击停止，请先刷新")
+            db._checked_conversation(job.cid)
+            outcome = db.stop_generation()
+            db._checked_conversation(job.cid)
+            if outcome.get("stopped"):
+                return job.update(job.context, dict(ok=True, status="cancelled", **outcome))
+            return dict(job.view(), **outcome)
+    raise ValueError("未知任务操作")
+
+
+def _batch(args, cancel):
+    items = args.get("tasks") or []
+    if not items or not isinstance(items, list):
+        raise ValueError("请提供任务列表")
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("question"), str) or not item["question"].strip():
+            raise ValueError("每项都需要 question")
+    out = []
+    for i, task in enumerate(items):
+        if cancel and cancel():
+            raise CancelledError("批量派发已取消，已发出的任务可在 doubao_tasks 中查看")
+        params = dict(task, background=True)
+        if args.get("request_id"):
+            params.setdefault("request_id", "%s/%d" % (args["request_id"], i))
+        try:
+            r = _invoke("doubao_ask", params, cancel)
+        except CancelledError:
+            raise
+        except Exception as e:
+            r = dict(ok=False, status="error", error=str(e))
+        out.append(r)
+        if r.get("status") in ("blocked", "send_unknown"):
+            break
+    ok = len(out) == len(items) and all(r.get("ok") for r in out)
+    return dict(ok=ok, status="submitted" if ok else "partial",
+                results=out, remaining=len(items) - len(out))
 
 
 def _hint() -> str:
@@ -743,10 +857,10 @@ DISPATCH = {
         a.get("conversation_id", ""), c, a.get("mode", "work"),
         a.get("model", ""), a.get("files") or [],
         a.get("env", ""), a.get("permission", ""), a.get("project", ""),
-        bool(a.get("restore", False))),
+        bool(a.get("restore", False)), a.get("background", False), a.get("request_id", "")),
     "doubao_ask_file": lambda a, c=None: tool_doubao_ask_file(
         a.get("question", ""), a.get("path", ""), int(a.get("timeout", 600)),
-        a.get("conversation_id", ""), c),
+        a.get("conversation_id", ""), c, a.get("background", False), a.get("request_id", "")),
     "doubao_cloud_get": lambda a, c=None: tool_doubao_cloud_get(
         a.get("conversation_id", ""), a.get("path", ""), a.get("dest", ""),
         int(a.get("timeout", 240)),
@@ -763,15 +877,19 @@ DISPATCH = {
     "doubao_models": lambda a, c=None: tool_doubao_models(),
     "doubao_choose": lambda a, c=None: tool_doubao_choose(
         a.get("choice", ""), int(a.get("timeout", 300)),
-        a.get("choices") or [], a.get("conversation_id", ""), a.get("panel_id", ""), c),
+        a.get("choices") or [], a.get("conversation_id", ""), a.get("panel_id", ""), c, a.get("task_id", "")),
     "doubao_wait": lambda a, c=None: tool_doubao_wait(
-        a.get("conversation_id", ""), int(a.get("timeout", 600)), c),
+        a.get("conversation_id", ""), int(a.get("timeout", 600)), c, a.get("task_id", "")),
     "doubao_status": lambda a, c=None: tool_doubao_status(),
-    "doubao_launch": lambda a, c=None: tool_doubao_launch(port_number(a.get("port"))),
+    "doubao_launch": lambda a, c=None: tool_doubao_launch(port_number(a.get("port")), a.get("isolated", False), c),
+    "doubao_tasks": lambda a, c=None: jobs.listing(a.get("limit",30),a.get("status","")),
+    "doubao_task": lambda a, c=None: tool_doubao_task(a.get("task_id",""),a.get("action","get"),
+                                                    int(a.get("timeout",8)), c),
+    "doubao_batch": _batch,
 }
 
 
-CDP_TOOLS = set(DISPATCH)
+CDP_TOOLS = set(DISPATCH) - {"doubao_tasks", "doubao_batch"}
 _INFLIGHT = set()
 # ─────────────────────────── MCP stdio 协议 ───────────────────────────
 
@@ -878,10 +996,16 @@ def _set_progress(reporter):
 
 def _invoke(name, args, cancel=None):
     fn = DISPATCH[name]
-    if name not in CDP_TOOLS:
+    if name not in CDP_TOOLS or (name == "doubao_task" and args.get("action","get") == "get"):
         return fn(args, cancel)
     port = port_number(args.get("port") if name == "doubao_launch" else None)
     with window_lock(port, cancel):
+        if os.getenv("DOUBAO_ISOLATED") == "1":
+            if name == "doubao_launch":
+                if not args.get("isolated"):
+                    raise CDPError("当前要求独立实例，请显式指定 isolated=true")
+            elif not (name == "doubao_task" and args.get("action") == "forget"):
+                instances.verify_instance(port, isolated=True)
         return fn(args, cancel)
 
 
