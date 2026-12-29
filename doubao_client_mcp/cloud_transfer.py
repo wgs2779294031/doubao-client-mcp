@@ -1,13 +1,14 @@
 """云电脑会话内的文件查询与取回。由调用者持有窗口锁和连接。"""
 import hashlib
+import os
 
-from .cdp_client import CDPError, CancelledError, cloud_workdir
+from .cdp_client import BlockedDialog, CDPError, CancelledError, DoubaoCDP, cloud_workdir
 from .cloud_cache import ChunkCache
 from .cloud_fetch import (
     B64_LINE, CHUNK_LINES,
     LIST_END, MAX_BYTES, CloudFetchError, chunk_prompt, decode_b64, expected_chars,
     extract_b64_answer, list_prompt, local_save_path, looks_not_found, meta_prompt,
-    parse_list_output, parse_meta, plan_chunks, resolve_cloud_path, save_unique,
+    output_lines, parse_list_output, parse_meta, plan_chunks, resolve_cloud_path, save_unique,
 )
 
 
@@ -19,7 +20,7 @@ def _list_complete(text):
 def _listing(ask, cid, workdir, directory):
     res = ask(list_prompt(directory), _list_complete)
     text = res.get("text") or ""
-    lines = [s for s in text.splitlines() if s.strip() and not s.strip().startswith(("```", "~~~"))]
+    lines = [s for s in output_lines(text) if s.strip() and not s.strip().startswith(("```", "~~~"))]
     files = parse_list_output(text)
     done = bool(lines and lines[-1] == LIST_END and len(lines) == len(files) + 1)
     result = dict(mode="list", conversation_id=cid, cloud_dir=directory,
@@ -47,8 +48,8 @@ MAX_BATCH = 8
 
 def transfer(db, conversation_id="", path="", dest="", timeout=240,
              max_bytes=None, cancel=None, tick=None, paths=None, cache=True,
-             pending=None, **options):
-    """列目录或取回文件。所有追问前后都检查当前会话。"""
+             pending=None, reserve_manifest=False, budget=None, before_send=None, **options):
+    """列目录或取回文件。每次追问前通过可选的 budget() 获取流程剩余秒数。"""
     if cancel and cancel():
         raise CancelledError("请求被调用方取消")
     if not isinstance(cache, bool):
@@ -69,16 +70,35 @@ def transfer(db, conversation_id="", path="", dest="", timeout=240,
     if not cid:
         raise CloudFetchError("请指定云电脑会话 ID 或切换到目标会话", reason="no_conversation")
 
-    def check_window():
+    def check_window(initial=False):
         if cancel and cancel():
             raise CancelledError("请求被调用方取消")
         if (db.current_conversation() or {}).get("conversation_id") != cid:
             raise CloudFetchError("窗口已切离目标会话", reason="conversation_changed",
                                   detail={"conversation_id": cid})
+        if not initial and (db.current_env() or "").strip() != "云电脑":
+            raise CloudFetchError("当前执行环境已变化，未继续取回", reason="not_cloud")
 
     def ask(prompt, check):
+        nonlocal before_send
         check_window()
-        res = db.ask_until(prompt, check=check, timeout=timeout, cancel_check=cancel)
+        dialog = db.blocking_dialog()
+        if isinstance(dialog, dict) and dialog:
+            raise BlockedDialog("有弹窗待处理，未发送云端追问", dialog=dialog, conversation_id=cid)
+        panel = db.choices()
+        if isinstance(panel, dict) and panel.get("choices"):
+            DoubaoCDP._needs_choice(panel, cid)
+        wait = timeout
+        if budget is not None:
+            left = budget()
+            if left <= 0:
+                raise CloudFetchError("取回时间预算已用完，未发送下一条云端追问", reason="timeout",
+                                      detail={"conversation_id": cid})
+            wait = min(timeout, left)
+        if before_send:
+            before_send()
+            before_send = None
+        res = db.ask_until(prompt, check=check, timeout=wait, cancel_check=cancel)
         check_window()
         reason = res.get("reason") or res.get("status")
         if reason == "timeout":
@@ -89,8 +109,8 @@ def transfer(db, conversation_id="", path="", dest="", timeout=240,
                                   detail={"conversation_id": cid})
         return res
 
-    check_window()
-    if "云电脑" not in (db.current_env() or ""):
+    check_window(initial=True)
+    if (db.current_env() or "").strip() != "云电脑":
         return dict(ok=False, status="not_cloud", conversation_id=cid,
                     error="当前会话不是云电脑环境", hint="本地会话产物请查看 artifacts")
     state = db.task_state()
@@ -98,11 +118,15 @@ def transfer(db, conversation_id="", path="", dest="", timeout=240,
         return dict(ok=False, status="running", conversation_id=cid, progress=state,
                     hint="请先用 doubao_wait 等待当前任务完成")
 
+    # Pin the first ask_until to the verified page even if the user switches
+    # between our preflight and its own pre-send conversation check.
+    db.turn_context["conversation_id"] = cid
+    db.last_env = {"env": "云电脑"}
     workdir = cloud_workdir(cid)
 
     def get(target):
         return _download(ask, check_window, tick, cid, target, dest, limit, cache,
-                         getattr(db, "port", None), cancel)
+                         getattr(db, "port", None), cancel, reserve_manifest=reserve_manifest)
 
     if paths is not None:
         return _batch(paths, workdir, cid, get, pending, cancel)
@@ -140,7 +164,7 @@ def _batch(paths, workdir, cid, get, pending, cancel):
             except CloudFetchError as exc:
                 result = dict(ok=False, status=exc.reason, error=str(exc),
                               detail=exc.detail, hint=exc.hint)
-                if exc.reason in ("timeout", "conversation_changed", "send_unknown", "running"):
+                if exc.reason in ("timeout", "conversation_changed", "not_cloud", "send_unknown", "running"):
                     interrupted = result
             except OSError as exc:
                 result = dict(ok=False, status="save_failed", error=str(exc))
@@ -156,7 +180,7 @@ def _batch(paths, workdir, cid, get, pending, cancel):
     return summary
 
 
-def _download(ask, check_window, tick, cid, target, dest, limit, cache, port, cancel):
+def _download(ask, check_window, tick, cid, target, dest, limit, cache, port, cancel, reserve_manifest=False):
     tick("问云端文件信息：%s" % target)
     res = ask(meta_prompt(target), _meta_ready)
     text = res.get("text") or ""
@@ -203,7 +227,11 @@ def _download(ask, check_window, tick, cid, target, dest, limit, cache, port, ca
                               hint="请重新调用以获取完整文件，或传 cache=false 跳过缓存",
                               detail={"cloud_sha256": want_sha, "local_sha256": actual_sha})
     check_window()
-    local_path = save_unique(local_save_path(cid, target, dest), raw)
+    destination = local_save_path(cid, target, dest)
+    if reserve_manifest and os.path.basename(destination).casefold() == "manifest.json":
+        destination = os.path.join(os.path.dirname(destination), "cloud-manifest.json")
+    local_path = (save_unique(destination, raw, reuse_identical=True) if reserve_manifest
+                  else save_unique(destination, raw))
     return dict(ok=True, status="done", mode="get", conversation_id=cid,
                 cloud_path=target, local_path=local_path, size=size, sha256=actual_sha,
                 verified=True, chunks=len(chunks), cached_chunks=reused,

@@ -45,7 +45,7 @@ from .cloud_fetch import CloudFetchError
 from .cloud_transfer import transfer
 from . import jobs, turn, instances, rich, cloud_cache, usage, history_search, capabilities
 from .runtime import load_turn, save_turn, window_lock, port_number
-from . import idle, queue_store, queueing, routing
+from . import deliveries, idle, queue_store, queueing, routing, workflows
 
 # Only legacy versions use initialize. Modern requests negotiate per request.
 SUPPORTED_PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
@@ -476,6 +476,7 @@ _register("doubao_sources", "分别读取指定回复的引用卡片、检索参
 _register("doubao_media", "将该条助手消息中可取回的图片或视频保存到本机，重名保留旧文件。"
           "传 task_id，或同时传 conversation_id 与 answer_id。", dict(
           _REPLY, dest={"type": "string", "description": "保存目录，默认 ~/Doubao/media/会话ID"},
+          kind={"type": "string", "enum": ["image", "video"], "description": "只取指定类型，保留原序号"},
           index={"type": "integer", "minimum": 0, "default": 0, "description": "序号从 1 开始，0 表示全部"},
           max_bytes={"type": "integer", "minimum": 1, "default": rich.DEFAULT_MEDIA_BYTES}))
 
@@ -554,6 +555,7 @@ _register("doubao_queue", "按 request_id 登记、逐项派发和收取。run �
                            "description": "用 Windows 当前用户 DPAPI 加密保存待执行参数，完成后清除"}})
 _register("doubao_resume", "按任务号自动续收。只对已确认的任务恢复读取，专用后台未启动时按需拉起。"
           "不会重发原问题或替人选择。", {"task_id": _TID, "timeout": _BUDGET}, ["task_id"])
+workflows.register(_register)
 INPUT_SCHEMAS = {item["name"]: item["inputSchema"] for item in TOOLS}
 for _schema in INPUT_SCHEMAS.values():
     _schema["additionalProperties"] = False
@@ -582,7 +584,7 @@ def _validate_args(name, args):
 
 def _error_text(exc):
     """Keep actionable tool errors, never echo arbitrary library or OS messages."""
-    if isinstance(exc, (_InputError, CDPError, CloudFetchError, queue_store.QueueError)):
+    if isinstance(exc, (_InputError, CDPError, CloudFetchError, queue_store.QueueError, deliveries.DeliveryError)):
         return str(exc)
     if isinstance(exc, OSError):
         return "系统操作失败，请检查文件、权限或客户端连接"
@@ -777,6 +779,17 @@ def _turn(operation, cid="", restore=False, resume=False, job=None, task_id=""):
         return error
 
 
+def _pending_turn(cid):
+    pending = jobs.active(cid)
+    saved = load_turn(cid)
+    if pending or saved.get("managed_send") or (saved.get("question_hash") and not saved.get("observed_only")):
+        error = dict(ok=False, status="failed", conversation_id=cid,
+                     error="这个会话已有待收取的任务，请先用 doubao_wait 或 doubao_choose 处理")
+        if pending:
+            error["pending_task_id"] = pending.id
+        return error
+
+
 def tool_doubao_ask(question: str, timeout: int = 300,
                     conversation_id: str = "", cancel=None,
                     mode: str = "work", model: str = "", files=None,
@@ -792,13 +805,8 @@ def tool_doubao_ask(question: str, timeout: int = 300,
         if not fresh:
             return jobs.replay(job)
     if conversation_id:
-        pending = jobs.active(conversation_id)
-        saved = load_turn(conversation_id)
-        if pending or saved.get("managed_send") or (saved.get("question_hash") and not saved.get("observed_only")):
-            error = dict(ok=False, status="failed", conversation_id=conversation_id,
-                         error="这个会话已有待收取的任务，请先用 doubao_wait 或 doubao_choose 处理")
-            if pending:
-                error["pending_task_id"] = pending.id
+        error = _pending_turn(conversation_id)
+        if error:
             return job.update({}, error) if job else error
 
     def ask(db, cid):
@@ -922,7 +930,13 @@ def tool_doubao_cloud_get(conversation_id: str = "", path: str = "",
                            max_bytes: int = None, cancel=None, **options) -> dict:
     try:
         with client() as db:
-            result = transfer(db, conversation_id, path, dest, timeout, max_bytes,
+            cid = conversation_id.strip() or db.current_conversation().get("conversation_id")
+            if not cid:
+                return dict(ok=False, status="no_conversation", error="请指定云电脑会话")
+            pending = _pending_turn(cid)
+            if pending:
+                return dict(pending, status="blocked")
+            result = transfer(db, cid, path, dest, timeout, max_bytes,
                               cancel, lambda msg: _progress({"phase": msg}), pending=_pending, **options)
             if result.get("status") == "running":
                 result["ok"] = True
@@ -1040,8 +1054,18 @@ def _message_output(args, cancel, save=False):
     with client() as db:
         db.open_conversation(cid)
         if save:
+            # Older jobs may have completed at a stand-alone generation receipt.
+            # Only follow a later media card in the very same question/answer group.
+            if args.get("task_id") and turn.generation_notice(job.result.get("answer")):
+                db._checked_conversation(cid)
+                actual = turn.generated_answer(db._nodes(), job.context.get("question_id"), aid)
+                db._checked_conversation(cid)
+                if actual:
+                    aid = actual
             return rich.save_media(db, cid, aid, args.get("dest",""), args.get("index",0),
-                                   args.get("max_bytes",rich.DEFAULT_MEDIA_BYTES),cancel)
+                                   args.get("max_bytes",rich.DEFAULT_MEDIA_BYTES), cancel,
+                                   kind_filter=args.get("kind"), reuse=args.get("_reuse", False),
+                                   on_count=args.get("_on_count"))
         data = rich.collect_rich(db, cid, aid, expand=args.get("expand", True))
         return dict(data, ok=data["rich_status"]=="ok", conversation_id=cid, answer_id=aid)
 
@@ -1253,7 +1277,11 @@ DISPATCH = {
 }
 
 
-CDP_TOOLS = set(DISPATCH) - {"doubao_tasks", "doubao_batch", "doubao_collect", "doubao_compare",
+_FLOWS = {"doubao_panel": "panel", "doubao_research": "research",
+          "doubao_assets": "assets", "doubao_cloud_run": "cloud"}
+for _tool, _flow in _FLOWS.items():
+    DISPATCH[_tool] = lambda a, c=None, kind=_flow: workflows.run(kind, a, c, sys.modules[__name__])
+CDP_TOOLS = set(DISPATCH) - set(_FLOWS) - {"doubao_tasks", "doubao_batch", "doubao_collect", "doubao_compare",
                              "doubao_usage", "doubao_queue", "doubao_resume"}
 _INFLIGHT = set()
 # ─────────────────────────── MCP stdio 协议 ───────────────────────────

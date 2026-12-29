@@ -53,6 +53,9 @@ def _store():
         db.execute("""CREATE TABLE IF NOT EXISTS queue_slots (
             queue_id TEXT NOT NULL, port INTEGER NOT NULL, client_key TEXT NOT NULL,
             task_id TEXT, PRIMARY KEY(port,client_key))""")
+        # Never infer ownership from a request name: old queues may be user-created.
+        db.execute("""CREATE TABLE IF NOT EXISTS queue_summaries (
+            parent_id TEXT PRIMARY KEY, child_id TEXT NOT NULL UNIQUE)""")
         db.execute("CREATE INDEX IF NOT EXISTS slots_by_queue ON queue_slots(queue_id)")
         # Bind inside reserve's transaction, before any click. Deleting a job
         # must leave its slot occupied, even if nobody ever read the receipt.
@@ -129,7 +132,8 @@ class Queue:
         self.tasks = None
 
 
-def open_queue(request_id, tasks=None, save_inputs=False, read_inputs=True):
+def open_queue(request_id, tasks=None, save_inputs=False, read_inputs=True, contract=None,
+               parent_id=None, existing_only=False):
     if not isinstance(request_id, str) or not request_id.strip():
         raise QueueError("队列需要非空 request_id")
     if type(save_inputs) is not bool:
@@ -138,18 +142,39 @@ def open_queue(request_id, tasks=None, save_inputs=False, read_inputs=True):
         if not isinstance(tasks, list) or not tasks or not all(isinstance(t, dict) for t in tasks):
             raise QueueError("tasks 需要非空任务列表")
         data = json.dumps(tasks, sort_keys=True, allow_nan=False).encode("utf8")
+        # Workflows also pin settings that can trigger additional paid operations.
+        # Only their digest is stored. A saved payload belongs to a plain queue.
+        if contract is not None:
+            if save_inputs:
+                raise QueueError("工作流不存储原始输入")
+            data += b"\0" + json.dumps(contract, sort_keys=True, allow_nan=False).encode("utf8")
         digest = hashlib.sha256(data).hexdigest()
     port = port_number()
     with _store() as db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT * FROM queues WHERE port=? AND request_id=?",
                          (port, request_id)).fetchone()
+        if parent_id is not None:
+            if not isinstance(parent_id, str) or request_id != "summary/" + parent_id:
+                raise QueueError("汇总请求号与主队列不匹配")
+            parent = db.execute(
+                "SELECT 1 FROM queues q WHERE q.port=? AND q.id=? AND NOT EXISTS "
+                "(SELECT 1 FROM queue_summaries WHERE child_id=q.id)", (port, parent_id)).fetchone()
+            if not parent:
+                raise QueueError("当前实例找不到对应主队列，无法派发汇总")
+            link = db.execute("SELECT child_id FROM queue_summaries WHERE parent_id=?",
+                              (parent_id,)).fetchone()
+            if (row or link) and not (row and link and row["id"] == link["child_id"]):
+                raise QueueError("无法确认现有汇总队列归属，请核对原任务，避免重复派发")
         if not row:
-            if tasks is None:
+            if tasks is None or existing_only:
                 raise QueueError("当前实例找不到这个队列")
             handle = uuid.uuid4().hex
             db.execute("INSERT INTO queues(id,port,request_id,digest,count,created) "
                        "VALUES(?,?,?,?,?,?)", (handle, port, request_id, digest, len(tasks), time.time()))
+            if parent_id is not None:
+                db.execute("INSERT INTO queue_summaries(parent_id,child_id) VALUES(?,?)",
+                           (parent_id, handle))
             db.executemany("INSERT INTO queue_slots(queue_id,port,client_key) VALUES(?,?,?)",
                            ((handle, port, _key(handle, i)) for i in range(len(tasks))))
         elif tasks is not None and row["digest"] != digest:
@@ -174,10 +199,20 @@ def listing(limit=30):
 
 
 def forget(request_id):
+    port = port_number()
     with _store() as db:
         db.execute("BEGIN IMMEDIATE")
-        db.execute("DELETE FROM queue_slots WHERE queue_id IN "
-                   "(SELECT id FROM queues WHERE port=? AND request_id=?)", (port_number(), request_id))
-        removed = db.execute("DELETE FROM queues WHERE port=? AND request_id=?",
-                             (port_number(), request_id)).rowcount
-    return dict(ok=True, forgotten=bool(removed), request_id=request_id)
+        row = db.execute("SELECT id FROM queues WHERE port=? AND request_id=?",
+                         (port, request_id)).fetchone()
+        if row:
+            handle = row["id"]
+            if db.execute("SELECT 1 FROM queue_summaries WHERE child_id=?", (handle,)).fetchone():
+                raise QueueError("汇总队列不能单独遗忘，请使用主队列的请求号")
+            link = db.execute("SELECT child_id FROM queue_summaries WHERE parent_id=?",
+                              (handle,)).fetchone()
+            if link:
+                db.execute("DELETE FROM queue_summaries WHERE parent_id=?", (handle,))
+            for queue_id in ([link["child_id"], handle] if link else [handle]):
+                db.execute("DELETE FROM queue_slots WHERE port=? AND queue_id=?", (port, queue_id))
+                db.execute("DELETE FROM queues WHERE port=? AND id=?", (port, queue_id))
+    return dict(ok=True, forgotten=bool(row), request_id=request_id)

@@ -48,7 +48,7 @@ def choose(models, strategy="auto", question="", preferred=None):
 
     counts = Counter(m for m in models if isinstance(m, str) and m.strip())
     names = [m for m, count in counts.items() if count == 1 and m == m.strip()
-             and not re.search(r"[\r\n]|\s+(?:最高|极高|高|中|低)$", m)]
+             and not re.search(r"[\r\n]|\s+(?:最高|极高|高|中|低|自动)$", m)]
     if preferred is not None:
         if not isinstance(preferred, (list, tuple)) or not all(
                 isinstance(m, str) and m.strip() for m in preferred):

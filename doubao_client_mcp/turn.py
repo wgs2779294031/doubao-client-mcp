@@ -17,6 +17,34 @@ def message_id(node):
     return str(node.get("id") or node.get("message_id") or "")
 
 
+def generation_notice(text):
+    """The client may put the queue receipt first or after an introduction."""
+    return bool(re.search(r"^\s*本次使用.{1,100}生成，.{1,60}(?:视频|图片)生成好后，我会主动发送给你",
+                          text or "", re.M))
+
+
+def generated_answer(nodes, question_id, receipt_id):
+    """Resolve a legacy queue receipt only within its original, visible turn."""
+    if not question_id or not receipt_id:
+        return ""
+    seen = False
+    for i, node in enumerate(nodes):
+        if not seen:
+            seen = message_id(node) == question_id and node.get("role") == "user"
+            continue
+        if node.get("role") != "assistant":
+            break
+        if message_id(node) == receipt_id and generation_notice(node.get("t")):
+            if node.get("media_card"):
+                return receipt_id
+            following = nodes[i+1:]
+            if (len(following) == 1 and following[0].get("role") == "assistant"
+                    and (following[0].get("media_card") or following[0].get("media"))):
+                return message_id(following[0])
+            break
+    return ""
+
+
 def _signature(node):
     return node.get("role", "") + ":" + fingerprint(node.get("t"))
 

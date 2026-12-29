@@ -186,6 +186,11 @@ def _markdown(payload):
     for msg in payload["messages"]:
         # Quoting the whole message as code preserves indentation and inert HTML.
         text = msg["text"]
+        if not text.strip() and msg.get("kind") in ("image", "video"):
+            label = "图片" if msg["kind"] == "image" else "视频"
+            lines.extend(["## %s · %s" % (msg["role"], msg["message_id"]), "",
+                          "[%s消息，未嵌入文件]" % label, ""])
+            continue
         fence = "`" * max([3] + [len(run) + 1 for run in re.findall(r"`+", text)])
         lines.extend(["## %s · %s" % (msg["role"], msg["message_id"]), "", fence,
                       text, fence, ""])

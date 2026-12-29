@@ -145,10 +145,13 @@ class History(unittest.TestCase):
         self.assertFalse(self.path.exists())
 
     def test_markdown(self):
+        self.db.messages.append(dict(role="assistant", text="", kind="image", message_id="m3"))
         r = hs.export_history(self.db, "orig", self.path.with_suffix(".md"))
         body = Path(r["path"]).read_text(encoding="utf-8")
         self.assertIn("````\nA.b\n    代码\n```\n````", body)
         self.assertIn("assistant · m2", body)
+        self.assertIn("[图片消息，未嵌入文件]", body)
+        self.assertEqual(r["next_message_id"], "m3")
 
 
 if __name__ == "__main__":

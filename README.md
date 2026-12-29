@@ -144,11 +144,88 @@ python -m doubao_client_mcp --call doubao_wait --args-file .\wait.json
 - 用 `doubao_route` 查看当前菜单下的建议模型及理由。只读菜单，不发问题。普通对话可能只提供“快速”和“专家”，工作任务菜单可能列出具体模型。发送时在 `doubao_ask` 或队列项里传 `strategy`，可选 `auto`、`fast`、`reasoning`、`code`、`research`、`balanced`。这些是基于本地文字和菜单标签的建议，不能保证模型能力、价格或联网。设置 `preferred` 可限定有序模型全名列表，无法唯一匹配时停止。显式 `model` 与策略互斥。不设置时保持原有选模方式。
 - 需要节省内存时，可为 Windows 后台 MCP 服务添加 `--background-desktop --idle-seconds 1800`，或单次检查 `--release-if-idle 1800`。默认不开启。计时从最近一次后台操作或首次核验开始，按专用进程跨宿主共享。检查只在服务运行时进行，遇到草稿、附件、弹窗、升级风险、未收取任务或归属不确定时保留实例。正常退出后可按需重新启动。不会安装系统服务或计划任务。
 
-## 28 个工具
+## 让豆包分头处理，再收回结果
+
+下面四个工具都需要稳定的 `request_id`。把示例保存为 UTF-8 的 `args.json`，将命令中的工具名替换为对应名称。
+
+```powershell
+doubao-client-mcp --background-desktop --call doubao_panel --args-file args.json
+```
+
+### 让两个模型独立回答
+
+`doubao_panel` 为每个模型开一个新会话，按顺序收齐回答，再开一个普通对话汇总。先用 `doubao_models` 核对当前模式的完整名称。示例会发三次提问。
+
+```json
+{
+  "request_id": "plan-review-01",
+  "question": "一周内如何验证用户愿不愿意用共享工具柜？给出最小实验和失败条件。",
+  "models": ["快速", "专家"],
+  "synthesis_model": "快速"
+}
+```
+
+普通对话是默认模式。要选工作模式中的具体模型，指定 `mode: "work"` 和对应的模型全名，按需指定 `env: "cloud"`。工作模式可能执行操作，先确认任务和权限。`synthesis_model` 始终取普通对话的模型名。`synthesize: false` 可以省去汇总，不要再传 `synthesis_model`。
+
+### 查资料和比对来源
+
+`doubao_research` 分别要求查找一手资料和反例。默认调用两次，沿用客户端选模，不能保证背后是不同模型。也可以像上例一样传 `models`。`web_search: true` 要求客户端有能核对的联网开关，省略时只在问题中要求检索。
+
+```json
+{
+  "request_id": "moon-sources-01",
+  "question": "请查找两家天文机构对月球的公开介绍，并列出原文链接。"
+}
+```
+
+两个工具都返回 `results`、`evidence` 和可选的 `synthesis`。汇总会向豆包再次发送问题、每份有效回答最多 3,000 字的节选和部分来源标题。不要提交不能再次分享的内容。程序区分引用卡、检索参考和正文链接，去除重复回答和重复网址。`shared_sources` 表示多份回答提及同一网址，`unique_sources` 表示只在一份回答中出现。网址不同也可能同源。研究流程中，带可比较网址的不同回答少于两份会返回 `insufficient_sources`。`fact_checked` 始终为 `false`，重要结论请打开原文核对。
+
+### 批量生成和归档
+
+`doubao_assets` 按顺序调用图片或视频生成技能，可能逐项消耗额度。每项仅收取对应类型，默认每项合计上限 32 MiB。`continue_on_error: true` 可跳过明确失败的任务，遇到送达不明或待选项仍暂停。
+
+```json
+{
+  "request_id": "shapes-01",
+  "dest": "D:/Doubao/exports",
+  "items": [
+    {"kind": "image", "prompt": "白色背景上的蓝色木块，正方形图片"},
+    {"kind": "video", "prompt": "白色背景上三枚蓝色木块依次倒下，原创无声短片"}
+  ]
+}
+```
+
+客户端可能在视频提示后追加当前时长和分辨率。请以实际输出为准，尤其要检查音轨。只有排队通知时继续等待。若豆包只回复文字，`needs_review` 表示需要读原回复，可能是参数待确认、拒绝或其他说明。工具不会替你确认。
+
+需要补充信息时，先取得对应授权，再用 `doubao_ask`，带上该项的 `conversation_id` 和新的稳定请求号回答。等后续任务完成后，向原批次的参数中添加 `"follow_ups": [{"index": 2, "task_id": "后续任务号"}]`。序号从 1 开始，只接收同一会话内后续已完成的任务。此操作只收取文件，保留原始 `results`。下次复查该批次也带上这组 `follow_ups`。
+
+### 在云电脑生成并取回文件
+
+`doubao_cloud_run` 只在新的云电脑工作会话派发任务。`files` 是要上传的本机附件。要取回文件，请同时提供 `paths` 和本机 `dest`，至多 8 个文件，默认每个上限 200,000 字节。相对路径从本次云工作目录开始。只需要文字结果时，省略这两个字段。
+
+```json
+{
+  "request_id": "cloud-table-01",
+  "question": "在当前云工作目录将 1 到 5 和对应平方写入 squares.csv。",
+  "paths": ["squares.csv"],
+  "dest": "D:/Doubao/exports"
+}
+```
+
+每个文件都会在原会话追加元数据查询和必要的分段请求。中断后先带原参数重查。若返回 `check_download`，请核对目标会话和本地目录，确认需要继续再把 `retry_id` 传入 `retry_download`。每次重试编号只对该次未完成的取回有效。不要让程序循环申请重试。
+
+### 续跑与校验
+
+- 每次调用的 `timeout` 默认 600 秒。已经开始的操作可能稍后才返回。按 `status`、`next_stage` 和每项回执判断进度。超时后用同一工具、请求号和原业务参数续跑，不能把 `ok` 单独当成完成标志。
+- 用 `doubao_queue` 的 `get` 和返回的 `queue_request_id` 可查看派发记录。流程不额外保存待发问题。遗忘主队列会连带清除汇总队列和下载进度，保留任务回执和文件。再用原请求号会重新派发。
+- `doubao_assets` 和 `doubao_cloud_run` 要求 `dest` 为本机绝对目录。产物按 `类型/队列号/四位序号` 分开存放，`manifest.json` 记录文件名、大小和 SHA-256。`downloads` 逐项列出结果，`artifacts` 列出文件。重试时会核对已有清单和文件，发生变动时保留现场。请先核实来源和内容再打开文件。
+
+## 32 个工具
 
 | 用途 | 工具 |
 | --- | --- |
 | 启动和诊断 | `doubao_launch`、`doubao_status`、`doubao_doctor` |
+| 多模型、调研与批量交付 | `doubao_panel`、`doubao_research`、`doubao_assets`、`doubao_cloud_run` |
 | 对话、附件、续等与回答选项 | `doubao_ask`、`doubao_ask_file`、`doubao_wait`、`doubao_choose` |
 | 查看任务和调度 | `doubao_task`、`doubao_tasks`、`doubao_batch`、`doubao_collect`、`doubao_compare`、`doubao_queue`、`doubao_resume` |
 | 必要时切换页面读取模型、工作台和技能 | `doubao_models`、`doubao_route`、`doubao_library`、`doubao_capabilities` |
@@ -164,9 +241,9 @@ python -m doubao_client_mcp --call doubao_wait --args-file .\wait.json
 - **联网与来源**　`web_search` 是要求设置客户端开关。若没有可核验的开关，明确传入会停止发送。省略时可在问题中要求检索。返回的 `source_status` 区分引用卡片 `citations`、检索参考资料 `references`、普通链接 `links_only`、无可见来源 `none_visible` 和无法读取 `unavailable`。逐条检查 `kind`，搜索时参考过的网页不一定支持回答中的具体结论。
 - **折叠的参考资料**　用 `doubao_sources` 指定一条回答。默认尝试展开该回答的内置检索资料面板，读取后尝试恢复原状。设 `expand: false` 可只读当前可见内容。后台桌面收取回答时也会尝试展开。返回的 `reference_panel` 记录界面标注的资料数、读到的可见项数、本次展开的面板数和恢复结果，分别对应 `reported`、`visible`、`opened` 和 `restored`。资料链接经过过滤和去重，条数可能少于界面计数。
 - **本地文件**　`files` 会把文件上传到对话。`doubao_ask_file` 把绝对路径写入工作任务，要求豆包在本机读取。限定必要文件和权限。产物列表只列出有本轮证据的文件，其他候选另列。
-- **媒体**　用已完成的 `task_id`，或 `conversation_id` 与 `answer_id` 一起定位。调用 `doubao_media` 才保存，`index` 从 1 开始，0 表示全部，单次默认合计 32 MiB。优先使用已渲染资源，部分视频需要预览后从豆包媒体域读取。缺少资源、链接过期或内容无法验证时查看 `failures`。
+- **媒体**　用已完成的 `task_id`，或 `conversation_id` 与 `answer_id` 一起定位。单次下载用 `doubao_media`，`index` 从 1 开始，0 表示全部，默认合计上限 32 MiB。优先使用已渲染资源，部分视频需要预览后从豆包媒体域读取。缺少资源、链接过期或内容无法验证时查看 `failures`。
 - **云电脑**　先用 `doubao_cloud_get` 列出目标会话目录，再传 `path` 或至多 8 项 `paths`。会向同一会话追加查询和分段请求，默认每个文件上限 200,000 字节。按长度和 SHA-256 校验后保存。重名保留旧文件，默认缓存已验证的分段，`cache: false` 可禁用。
-- **历史**　`doubao_search` 优先传指定会话列表，省略时只检索侧栏可见的近期会话。导出使用 `doubao_export`，目标为绝对路径的 Markdown 或 JSON。下一次把 `next_message_id` 作为 `after_message_id`。扫描不完整或找不到起点时不写文件。
+- **历史**　`doubao_search` 优先传指定会话列表，省略时只检索侧栏可见的近期会话。导出使用 `doubao_export`，目标为绝对路径的 Markdown 或 JSON。已识别的纯媒体消息保留类型与消息号，不嵌入文件。下一次把 `next_message_id` 作为 `after_message_id`。扫描不完整或找不到起点时不写文件。
 
 ## 数据、权限与兼容性
 

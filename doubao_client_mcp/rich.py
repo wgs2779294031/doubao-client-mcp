@@ -620,7 +620,8 @@ def _preview_video(db, cid, aid, item, check_cancel):
 
 
 def save_media(db, conversation_id, answer_id, dest="", index=0,
-               max_bytes=DEFAULT_MEDIA_BYTES, cancel_check=None):
+               max_bytes=DEFAULT_MEDIA_BYTES, cancel_check=None, kind_filter=None, reuse=False,
+               on_count=None):
     """Save a 1-based item or all items (index=0), sharing one total byte budget."""
     artifacts, failures = [], []
 
@@ -639,7 +640,11 @@ def save_media(db, conversation_id, answer_id, dest="", index=0,
         return finish()
     check_cancel()
     rich, handles = _inspect(db, conversation_id, answer_id)
-    selected = [m for m in rich["media"] if not index or m["index"] == index]
+    selected = [m for m in rich["media"] if (not index or m["index"] == index)
+                and (kind_filter is None or m["kind"] == kind_filter)]
+    if on_count and len(selected) < on_count(len(selected)):
+        failures.append(dict(index=index, reason="incomplete_media"))
+        return finish()
     if not selected:
         reason = rich["rich_status"] if rich["rich_status"] != "ok" else "media_not_visible"
         failures.append(dict(index=index, reason=reason))
@@ -683,7 +688,8 @@ def save_media(db, conversation_id, answer_id, dest="", index=0,
             break
         try:
             data, ext = _decode(payload, kind, remaining)
-            path = save_unique(os.path.join(directory, f"{kind}-{number}{ext}"), data)
+            destination = os.path.join(directory, f"{kind}-{number}{ext}")
+            path = save_unique(destination, data, reuse_identical=True) if reuse else save_unique(destination, data)
         except ValueError as exc:
             failures.append(dict(index=number, reason=str(exc)))
             continue

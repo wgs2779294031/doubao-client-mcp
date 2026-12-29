@@ -13,6 +13,8 @@ EXPECTED_TOOLS = {
     "doubao_tasks", "doubao_task", "doubao_batch", "doubao_compare", "doubao_collect",
     "doubao_sources", "doubao_media", "doubao_cloud_cache_clear", "doubao_search",
     "doubao_export", "doubao_usage", "doubao_capabilities", "doubao_doctor",
+    "doubao_resume", "doubao_route", "doubao_queue", "doubao_research",
+    "doubao_panel", "doubao_assets", "doubao_cloud_run",
 }
 REQ_PROTO = "2024-11-05"
 

@@ -20,6 +20,7 @@ import base64
 import binascii
 import os
 import re
+import stat
 import tempfile
 
 # 一段追问让云端贴多少行 base64。
@@ -127,10 +128,19 @@ def chunk_prompt(path: str, first: int, last: int) -> str:
 _FENCE_RE = re.compile(r"```[A-Za-z0-9_+-]*\s*\n?(.*?)```", re.S)
 _B64_LINE_RE = re.compile(r"^[A-Za-z0-9+/=]+$")
 _SHA_RE = re.compile(r"\b([0-9a-fA-F]{64})\b")
-_SIZE_LINE_RE = re.compile(r"^\s*(\d+)(?:\s+\S.*)?$")
+_SHA_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]{64})(?:\s|$)")
+_SIZE_LINE_RE = re.compile(r"^\s*([0-9]{1,20})(?:\s|$)")
 _LIST_LINE_RE = re.compile(r"^\s*(\d+)\s+(.+?)\s*$")
 _NOT_FOUND_WORDS = ("No such file", "没有那个文件", "不存在", "cannot access",
                     "cannot stat", "cannot open", "Command not found", "command not found")
+
+
+def output_lines(answer):
+    """The desktop can render the code language as a separate first line."""
+    lines = (answer or "").strip().splitlines()
+    if lines and lines[0].strip().lower() in ("plaintext", "base64", "shell", "text", "bash", "sh", "txt"):
+        return lines[1:]
+    return lines
 
 
 def extract_b64_answer(answer: str, want_chars: int = 0) -> str:
@@ -150,7 +160,12 @@ def extract_b64_answer(answer: str, want_chars: int = 0) -> str:
         tok = re.sub(r"[^A-Za-z0-9+/=]", "", tok)
     else:
         good = []
-        for ln in raw.splitlines():
+        # A real base64 line can coincidentally spell e.g. "text". Prefer
+        # the raw data when it is already the exact expected length.
+        compact = re.sub(r"\s+", "", raw)
+        if want_chars and len(compact) == want_chars and _B64_LINE_RE.fullmatch(compact):
+            return compact
+        for ln in output_lines(raw):
             s = re.sub(r"\s+", "", ln)
             if s and _B64_LINE_RE.match(s) and len(s) >= 4:
                 good.append(s)
@@ -179,29 +194,32 @@ def decode_b64(tok: str) -> bytes:
 
 
 def parse_meta(answer: str) -> dict:
-    """从「wc -c + sha256sum」的混合输出里抠出 size 和 sha256。
-
-    容忍中文说明和 Markdown 表格：size 取第一条以数字打头的独立行
-    （``59800 /path`` 或光秃秃的 ``59800``），sha 取第一个 64 位十六进制串。
-    返回 {"size": int|None, "sha256": str|None}
-    """
-    text = answer or ""
-    sha = None
-    m = _SHA_RE.search(text)
-    if m:
-        sha = m.group(1).lower()
-    size = None
-    for ln in text.splitlines():
-        mm = _SIZE_LINE_RE.match(ln)
-        if mm:
-            # 排除 sha 行（纯 hex 串不是纯数字，不会匹配到这里）
-            size = int(mm.group(1))
-            break
+    """优先读取 wc、sha256sum 的首列。路径和文件名不能充当元数据。"""
+    sha = size = None
+    fallback = []
+    for line in (answer or "").splitlines():
+        digest = _SHA_LINE_RE.match(line)
+        count = _SIZE_LINE_RE.match(line)
+        if digest and sha is None:
+            sha = digest.group(1).lower()
+        if count and size is None:
+            size = int(count.group(1))
+        # Keep labels and Markdown cells for non-verbatim replies. Exclude paths,
+        # even when a filename contains spaces, a byte count or a 64-hex stem.
+        if digest or (count and not re.match(r"\s*(?:字节|bytes?\b|sha-?256\b)", line[count.end():], re.I)):
+            continue
+        for field in line.split("|"):
+            if "/" not in field and "\\" not in field:
+                fallback.append(field.strip())
+    text = "\n".join(fallback)
+    if sha is None:
+        match = _SHA_RE.search(text)
+        if match:
+            sha = match.group(1).lower()
     if size is None:
-        # 兜底：整段文本里找带千分位或表格里的「| 59800 |」
-        mm = re.search(r"(?:^|[^\d])(\d{1,12})(?:\s*(?:字节|bytes?))", text)
-        if mm:
-            size = int(mm.group(1))
+        match = re.search(r"(?<!\d)(\d{1,12})\s*(?:字节|bytes?)", text, re.I)
+        if match:
+            size = int(match.group(1))
     return {"size": size, "sha256": sha}
 
 
@@ -273,10 +291,25 @@ def local_save_path(conversation_id: str, cloud_path: str, dest: str = "") -> st
     return os.path.join(root, name)
 
 
-def save_unique(path, data):
+def _already_saved(path, data):
+    """Reuse an unchanged partial batch output. Never follow a link to compare data."""
+    try:
+        info = os.lstat(path)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != len(data)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            return False
+        with open(path, "rb") as source:
+            return os.path.samestat(info, os.fstat(source.fileno())) and source.read(len(data) + 1) == data
+    except OSError:
+        return False
+
+
+def save_unique(path, data, *, reuse_identical=False, exact=False):
     """在目标目录中完成写入后原子发布，同名时换名重试，不替换已有文件。"""
     parent = os.path.dirname(path) or "."
     os.makedirs(parent, exist_ok=True)
+    if reuse_identical and not exact and _already_saved(path, data):
+        return path
     stem, ext = os.path.splitext(path)
     tmp = tempfile.NamedTemporaryFile(dir=parent, suffix=".part", delete=False)
     moved = False
@@ -296,6 +329,10 @@ def save_unique(path, data):
                     os.link(tmp.name, target)
                 return target
             except FileExistsError:
+                if exact:
+                    raise
+                if reuse_identical and _already_saved(target, data):
+                    return target
                 index += 1
     finally:
         if not moved:

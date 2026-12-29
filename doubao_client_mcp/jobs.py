@@ -112,6 +112,17 @@ def get(task_id):
     return _read(row)
 
 
+def follow_up(original, task_id):
+    """A manually supplied continuation must be newer and in the exact same chat."""
+    with _store() as db:
+        row = db.execute(
+            "SELECT j.* FROM jobs j JOIN jobs p ON j.port=p.port AND j.cid=p.cid "
+            "WHERE p.port=? AND p.id=? AND j.id=? AND j.id<>p.id AND j.cid<>'' "
+            "AND j.created>p.updated AND j.status='done' AND p.status='done'",
+            (port_number(), original, task_id)).fetchone()
+    return _read(row) if row else None
+
+
 def active(cid):
     if not cid:
         return None

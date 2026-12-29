@@ -115,14 +115,16 @@ def shape_history(msgs: list, limit: int = 30, max_chars: int = 4000) -> dict:
 
     规则：
       - 按滚动坐标（top）排时间顺序；
-      - 没正文的占位块直接丢掉（客户端会把滚远的老消息正文卸载）；
+      - 保留已渲染的纯媒体消息 ID，跳过无法确认内容的空占位块；
       - limit>0 只留最近这么多条，0 表示全量；
       - 单条超过 max_chars 截断并标记，max_chars=0 不截断。
     抽成纯函数是为了能脱开客户端单测。
     """
     ordered = sorted(msgs, key=lambda m: m.get("top", 0))
-    with_text = [m for m in ordered if (m.get("text") or "").strip()]
-    picked = with_text[-limit:] if limit and limit > 0 else with_text
+    present = [m for m in ordered if (m.get("text") or "").strip()
+               or (m.get("id") and m.get("kind") in ("image", "video"))]
+    with_text = sum(bool((m.get("text") or "").strip()) for m in present)
+    picked = present[-limit:] if limit and limit > 0 else present
     out = []
     clipped = 0
     for m in picked:
@@ -134,7 +136,7 @@ def shape_history(msgs: list, limit: int = 30, max_chars: int = 4000) -> dict:
                     "message_id": m.get("id", ""),
                     "kind": m.get("kind", "text"),
                     "from": m.get("from", "dom")})
-    return {"scanned": len(ordered), "with_text": len(with_text),
+    return {"scanned": len(ordered), "with_text": with_text, "media_only": len(present) - with_text,
             "clipped": clipped, "messages": out}
 
 
@@ -802,6 +804,12 @@ class DoubaoCDP:
     # 怎么滚回来都不补渲染。好在 React 的 props 里还留着完整消息对象
     # （props.children[0].props.children.props.message，message_id 能对上），
     # 里面的 tts_content 就是全文。所以：DOM 有字就用 DOM，没有或更短就用 tts_content。
+    _MEDIA_KIND_JS = r"""((e) => {
+      if (e.querySelector('video[src],[data-testid="message_video_content"] video')) return 'video';
+      const images = e.querySelectorAll('[data-testid="message_image_content"] img');
+      if ([...images].some(i => i.complete && i.naturalWidth > 0)) return 'image';
+      return 'other';
+    })(e)"""
     _MSG_COLLECT_JS = r"""
     (() => {
       const sc = document.querySelector('[class*="v_list_scroller"]');
@@ -849,8 +857,8 @@ class DoubaoCDP:
           role: (e.closest('.justify-end') ? 'user' : 'assistant'),
           top: Math.round(r.top - sr.top + sc.scrollTop),
           text: text,
-          kind: text ? 'text' : 'other',
-          from: fib.length > dom.length ? 'fiber' : (dom ? 'dom' : 'none')
+          kind: text ? 'text' : __MEDIA_KIND__,
+          from: fib.length > dom.length ? 'fiber' : 'dom'
         });
       });
       return JSON.stringify({
@@ -859,7 +867,7 @@ class DoubaoCDP:
         missing: document.querySelectorAll('[data-testid="message_content"]').length !== out.length
       });
     })()
-    """
+    """.replace("__MEDIA_KIND__", _MEDIA_KIND_JS)
 
     def history(self, conversation_id: str = None, limit: int = 30,
                 max_chars: int = 4000, settle: float = 0.28, checkpoint=None) -> dict:
@@ -910,11 +918,11 @@ class DoubaoCDP:
                               role: (e.closest('.justify-end') ? 'user' : 'assistant'),
                               top: out.length,
                               text: parts.join('\\n'),
-                              kind: parts.length ? 'text' : 'other'});
+                              kind: parts.length ? 'text' : __MEDIA_KIND__});
                   });
                   return JSON.stringify({sh: 0, ch: 0, st: 0, items: out,
                     missing: document.querySelectorAll('[data-testid="message_content"]').length !== out.length});
-                })()""", timeout=8000)
+                })()""".replace("__MEDIA_KIND__", self._MEDIA_KIND_JS), timeout=8000)
                 raw = raw2
                 if not raw:
                     break
@@ -934,7 +942,8 @@ class DoubaoCDP:
                     continue
                 old = seen.get(it["id"])
                 # 同一 id 出现多次时留文字更全的那份（流式/折叠会变）
-                if old is None or len(it.get("text") or "") > len(old.get("text") or ""):
+                if (old is None or len(it.get("text") or "") > len(old.get("text") or "")
+                        or (not old.get("text") and it.get("kind") in ("image", "video"))):
                     seen[it["id"]] = it
             if not d.get("sh"):
                 reached_end = d.get("sh") == 0 and bool(d["items"]) and not steps
@@ -971,14 +980,15 @@ class DoubaoCDP:
         }})()""", timeout=6000)
 
         shaped = shape_history(list(seen.values()), limit=limit, max_chars=max_chars)
+        skipped = shaped["scanned"] - shaped["with_text"] - shaped["media_only"]
         return {"conversation_id": conv.get("conversation_id"),
                 "title": conv.get("title"),
                 "complete": bool(want_all and started_at_top and reached_end
-                                 and shaped["with_text"] == shaped["scanned"]
+                                 and not skipped
                                  and shaped["scanned"] and not incomplete and not shaped["clipped"]),
                 "scanned": shaped["scanned"],
                 "with_text": shaped["with_text"],
-                "skipped": shaped["scanned"] - shaped["with_text"],
+                "media_only": shaped["media_only"], "skipped": skipped,
                 "returned": len(shaped["messages"]),
                 "scroll_steps": steps + 1,
                 "clipped": shaped["clipped"],
@@ -1198,7 +1208,9 @@ class DoubaoCDP:
 
     @staticmethod
     def _model_name(chip):
-        return re.sub(r"\s+(最高|极高|高|中|低)$", "", chip.strip())
+        # Some work-mode chips show a separate automatic reasoning setting.
+        # Keep the stand-alone model named 自动 intact, including in _SEND_JS.
+        return re.sub(r"\s+(最高|极高|高|中|低|自动)$", "", chip.strip())
 
     _MODEL_ROWS = r"""[...document.querySelectorAll('[role="menuitem"]')]
       .filter(e => e.getClientRects().length && !e.disabled &&
@@ -2482,7 +2494,7 @@ class DoubaoCDP:
           norm(copy.textContent) !== norm(question)) return 'draft_changed';
       const chip = tid => (document.querySelector('[data-testid="' + tid + '"]')?.innerText || '')
                            .replace(/\s+/g, ' ').trim();
-      if ((model && chip('chat_input_action_model').replace(/\s+(最高|极高|高|中|低)$/, '') !== model) ||
+      if ((model && chip('chat_input_action_model').replace(/\s+(最高|极高|高|中|低|自动)$/, '') !== model) ||
           (env && chip('chat_input_action_mode') !== env)) return 'settings_changed';
       if (files.length) {
         const names = __ATTACHMENT_NAMES__;
@@ -2689,10 +2701,9 @@ class DoubaoCDP:
           '[data-testid="message_attachment_grid"] [data-testid="attachment_file_item"]')];
         const attachment_names = items.map(item =>
           (item.querySelector('[data-testid="message_nested_content_file_name"]')?.innerText || '').trim());
-        const media_pending = role === 'assistant' && parts.slice(1).some(s =>
-          /^本次使用.{1,100}生成，.{1,60}(?:视频|图片)生成好后，我会主动发送给你/.test(s.trim()))
-          && !el.querySelector('video,[data-testid=message_video_content],[data-testid=message_image_content]');
-        return {id, role, t, i, len:t.length, media, media_pending,
+        const media_card = role === 'assistant' &&
+          !!el.querySelector('video,[data-testid=message_video_content],[data-testid=message_image_content]');
+        return {id, role, t, i, len:t.length, media, media_card,
                 attachment_names, attachment_count:items.length};
       }));
     })()
@@ -2707,6 +2718,9 @@ class DoubaoCDP:
             raise CDPError("消息列表读取失败") from exc
         if not isinstance(rows, list) or not all(isinstance(n, dict) for n in rows):
             raise CDPError("消息列表格式不正确")
+        for node in rows:
+            node["media_pending"] = (node.get("role") == "assistant" and not node.get("media_card")
+                                     and turn.generation_notice(node.get("t")))
         return rows
 
     def _read_latest(self) -> str:

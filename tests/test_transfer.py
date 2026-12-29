@@ -9,11 +9,12 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from doubao_client_mcp.artifacts import collect_local
+from doubao_client_mcp.cdp_client import BlockedDialog, CDPError, DoubaoCDP, NeedsChoice
 from doubao_client_mcp.cloud_fetch import (
     CloudFetchError, LIST_END, list_prompt, local_save_path, save_unique,
 )
@@ -49,6 +50,12 @@ class Fake:
     def task_state(self):
         return {}
 
+    def blocking_dialog(self):
+        return {}
+
+    def choices(self):
+        return {}
+
     def ask_until(self, prompt, check, **kwargs):
         if "wc -c" in prompt:
             text = "%d /file\n%s /file" % (len(self.data), hashlib.sha256(self.data).hexdigest())
@@ -66,6 +73,59 @@ class TransferTests(unittest.TestCase):
         state.start()
         self.addCleanup(state.stop)
         self.db = Fake(self.dest)
+
+    def test_first_followup_pins_conversation_even_after_preflight(self):
+        db = self.db
+        db.turn_context = {}
+        db.ws = True
+        db._checked_conversation = DoubaoCDP._checked_conversation.__get__(db)
+        db._send_once = Mock(side_effect=AssertionError("unexpected send"))
+
+        def switch(*args, **kwargs):
+            db.page = "B"
+            return DoubaoCDP.ask_until(db, *args, **kwargs)
+
+        db.ask_until = switch
+        with self.assertRaises(CDPError):
+            transfer(db, "A", "file.txt", self.dest)
+        db._send_once.assert_not_called()
+        self.assertEqual(db.turn_context["conversation_id"], "A")
+
+    def test_budget_applies_to_each_prompt(self):
+        self.db.data = b"abc"
+        with patch.object(self.db, "ask_until", wraps=self.db.ask_until) as ask:
+            transfer(self.db, "A", "file.txt", self.dest, timeout=20,
+                     budget=Mock(side_effect=[60, 3]), cache=False)
+            self.assertEqual([c.kwargs["timeout"] for c in ask.call_args_list], [20, 3])
+            ask.reset_mock()
+            with self.assertRaises(CloudFetchError) as error:
+                transfer(self.db, "A", budget=lambda: 0)
+            self.assertEqual(error.exception.reason, "timeout")
+            ask.assert_not_called()
+            result = transfer(self.db, "A", paths=["first.txt", "second.txt"], dest=self.dest,
+                              budget=Mock(side_effect=[3, 0]), cache=False)
+            self.assertEqual(result["status"], "timeout")
+            self.assertEqual([f["status"] for f in result["results"]], ["timeout", "skipped"])
+            ask.assert_called_once()
+            self.assertFalse((self.dest / "first.txt").exists())
+
+    def test_dialog_and_choice_stop_before_followup(self):
+        self.db.data = b"abc"
+        dialog = dict(text="confirm", buttons=["ok"])
+        panel = dict(question="pick", choices=[dict(title="option")], multi=True, step="1/2")
+        with patch.object(self.db, "ask_until", wraps=self.db.ask_until) as ask:
+            self.db.blocking_dialog = Mock(return_value=dialog)
+            with self.assertRaises(BlockedDialog) as error:
+                transfer(self.db, "A", "file.txt", self.dest)
+            self.assertEqual(error.exception.dialog, dialog)
+            ask.assert_not_called()
+            self.db.blocking_dialog.return_value = {}
+            self.db.choices = Mock(side_effect=[{"choices": []}, panel])
+            with self.assertRaises(NeedsChoice) as error:
+                transfer(self.db, "A", "file.txt", self.dest, cache=False)
+            self.assertEqual(error.exception.choices, panel["choices"])
+            self.assertEqual(error.exception.conversation_id, "A")
+            ask.assert_called_once()
 
     def test_versions(self):
         self.db.data = b"first"
@@ -104,7 +164,8 @@ class TransferTests(unittest.TestCase):
             transfer(self.db, "A")
         self.assertEqual(exc.exception.reason, "timeout")
         for text, status, count in [("", "list_incomplete", 0), ("3 /f", "list_incomplete", 1),
-                                    (LIST_END, "done", 0), ("3 /f\n"+LIST_END, "done", 1)]:
+                                    (LIST_END, "done", 0), ("3 /f\n"+LIST_END, "done", 1),
+                                    ("plaintext\n3 /f\n"+LIST_END, "done", 1)]:
             self.db.ask_until = lambda *a, **k: dict(ok=True, text=text)
             result = transfer(self.db, "A")
             self.assertEqual((result["status"], result["count"]), (status, count))
