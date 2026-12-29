@@ -36,7 +36,7 @@ def _listener(port):
     script = r"""
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
-$rows = @(Get-NetTCPConnection -State Listen | Where-Object { $_.LocalPort -eq PORT_NUMBER })
+$rows = @(Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetTCPConnection -Filter "LocalPort=PORT_NUMBER AND State=2")
 $items = foreach ($row in $rows) {
     $proc = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $row.OwningProcess)
     [PSCustomObject]@{ address=$row.LocalAddress; pid=$row.OwningProcess;
@@ -47,7 +47,7 @@ ConvertTo-Json -InputObject @($items) -Compress
     shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     try:
         proc = subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-Command", script],
-                              capture_output=True, check=True, timeout=10, creationflags=0x08000000)
+                              capture_output=True, check=True, timeout=30, creationflags=0x08000000)
         rows = json.loads(proc.stdout.decode("utf-8-sig"))
         if rows == []:
             return None

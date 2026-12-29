@@ -17,7 +17,7 @@ import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from doubao_client_mcp import rich
-from doubao_client_mcp.cdp_client import CancelledError
+from doubao_client_mcp.cdp_client import CDPError, CancelledError
 
 
 def png():
@@ -69,6 +69,87 @@ class Offline(unittest.TestCase):
         result = rich.collect_rich(self.db, "convA", "answer-A")
         self.assertEqual(result["source_status"], "links_only")
         self.assertEqual(result["sources"], [dict(link, snippet="")])
+
+    def test_wrapped_sources(self):
+        url = "https://link.wtturl.cn/?target="
+        direct = "https://www.python.org/x?a=one&b=two"
+        urls = [url + "https%3A%2F%2Fwww.python.org%2Fx%3Fa%3Done%26b%3Dtwo&scene=1",
+                direct, url + "javascript:no", url + "https://user:password@host/",
+                url + "https://a.invalid/&target=https://b.invalid/", url + "https://@host/"]
+        self.db.ev.return_value = dict(media=[], sources=[
+            dict(kind="link", url=u, title="autolink", context="See the reference") for u in urls])
+        result = rich.collect_rich(self.db, "convA", "answer-A")
+        self.assertEqual(result["source_status"], "links_only")
+        self.assertEqual(result["sources"], [dict(kind="link", title="", url=direct,
+                         snippet="", via="link.wtturl.cn", context="See the reference")])
+        self.assertIn("retrieved_at", result)
+        self.db.ev.assert_called_once()
+
+    def cache_fixture(self):
+        url = "https://other.invalid/path.png?key=secret"
+        item = dict(ITEM, source="cross_origin", downloadable=False,
+                    media_id=hashlib.sha256(url.encode()).hexdigest())
+        self.db.ev.return_value = dict(media=[item], sources=[])
+        self.resource = dict(url=url, type="Image", mimeType="image/png", contentSize=len(IMAGE))
+        self.tree = dict(frame=dict(id="f", loaderId="doc"), resources=[self.resource])
+        self.payload = dict(base64Encoded=True, content=PAYLOAD["encoded"])
+        def call(method, params=None, **kwargs):
+            if method == "Page.getResourceTree":
+                return dict(result=dict(frameTree=self.tree))
+            if method == "Page.enable":
+                return dict(result={})
+            self.assertEqual(method, "Page.getResourceContent")
+            self.assertEqual(params, dict(frameId="f", url=url))
+            return dict(result=self.payload)
+        self.db._call = Mock(side_effect=call)
+
+    def test_cached_resource(self):
+        self.cache_fixture()
+        result = self.save()
+        self.assertTrue(result["ok"])
+        self.assertEqual(Path(result["artifacts"][0]["path"]).read_bytes(), IMAGE)
+        self.assertNotIn("secret", json.dumps(result))
+        self.assertNotIn("secret", json.dumps(rich.collect_rich(self.db, "convA", "answer-A")))
+        self.assertNotEqual(self.save()["artifacts"][0]["path"], result["artifacts"][0]["path"])
+
+    def test_reject_resource(self):
+        for patch in [dict(failed=True), dict(canceled=True), dict(contentSize=0),
+                      dict(type="Media"), dict(mimeType="text/html"), dict(url="https://a.invalid/")]:
+            self.cache_fixture()
+            self.resource.update(patch)
+            self.assertFalse(self.save()["ok"])
+            self.assertEqual(self.db._call.call_count, 1)
+        self.cache_fixture()
+        self.tree.update(resources=[], childFrames=[dict(resources=[self.resource])])
+        self.assertFalse(self.save()["ok"])
+        self.tree["resources"] = [self.resource, self.resource]
+        self.assertEqual(self.save()["failures"][0]["reason"], "ambiguous_media")
+        self.cache_fixture()
+        self.assertEqual(self.save(max_bytes=1)["failures"][0]["reason"], "too_large")
+        self.assertEqual(self.db._call.call_count, 1)
+        self.resource.update(mimeType="image/jpeg")
+        self.assertEqual(self.save()["failures"][0]["reason"], "mime_mismatch")
+        self.payload.update(base64Encoded=False)
+        self.assertEqual(self.save()["failures"][0]["reason"], "resource_unavailable")
+        self.assertFalse(list(self.dest.iterdir()))
+
+    def test_cache_changed_or_evicted(self):
+        for changed in [True, False]:
+            self.cache_fixture()
+            original = self.db._call.side_effect
+            def call(method, *args, **kwargs):
+                if method == "Page.getResourceContent":
+                    if changed:
+                        self.tree["frame"]["loaderId"] = "new"
+                    else:
+                        raise CDPError("secret URL")
+                return original(method, *args, **kwargs)
+            self.db._call.side_effect = call
+            result = self.save()
+            self.assertEqual(result["failures"][0]["reason"],
+                             "media_changed" if changed else "resource_unavailable")
+            self.assertNotIn("secret", json.dumps(result))
+        self.assertFalse(list(self.dest.iterdir()))
 
     def test_repeat_save_does_not_overwrite(self):
         self.db.ev.side_effect = [{"sources": [], "media": [ITEM]}, PAYLOAD] * 2
@@ -155,7 +236,7 @@ HTML = """
 @unittest.skipUnless(os.getenv("DOUBAO_SYNTHETIC_BROWSER") == "1", "optional synthetic browser")
 class BrowserFixture(unittest.TestCase):
     def setUp(self):
-        from playwright.sync_api import sync_playwright
+        from playwright.sync_api import Error, sync_playwright
         pw = sync_playwright().start()
         self.addCleanup(pw.stop)
         options = dict(headless=True, args=["--disable-background-networking",
@@ -186,6 +267,13 @@ class BrowserFixture(unittest.TestCase):
         }""")
         self.db = Page()
         self.db.ev = lambda expr, **kwargs: self.page.evaluate(expr)
+        cdp = context.new_cdp_session(self.page)
+        def call(method, params=None, **kwargs):
+            try:
+                return dict(result=cdp.send(method, params or {}))
+            except Error:
+                raise CDPError("resource unavailable") from None
+        self.db._call = call
         tmp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent)
         self.addCleanup(tmp.cleanup)
         self.dest = Path(tmp.name)
@@ -202,13 +290,55 @@ class BrowserFixture(unittest.TestCase):
         self.assertNotIn("base64", json.dumps(result))
         for mid, expected in (("question", "not_assistant"), ("missing", "message_not_visible")):
             self.assertEqual(rich.collect_rich(self.db, "convA", mid)["rich_status"], expected)
+        before = list(self.requests)
         result = rich.save_media(self.db, "convA", "answer-A", self.dest)
-        self.assertEqual(result["status"], "partial", result)
-        self.assertEqual(result["failures"], [dict(index=3, reason="cross_origin")])
-        self.assertEqual([Path(i["path"]).read_bytes() for i in result["artifacts"]], [IMAGE] * 3)
+        self.assertEqual(result["status"], "done", result)
+        self.assertEqual(result["failures"], [])
+        self.assertEqual([Path(i["path"]).read_bytes() for i in result["artifacts"]], [IMAGE] * 4)
+        self.assertEqual(before, self.requests)
+        self.assertNotIn("other.invalid", json.dumps(result))
         self.assertNotIn(("https://other.invalid/external.png", "fetch"), self.requests)
         large = rich.save_media(self.db, "convA", "answer-A", self.dest, index=1, max_bytes=64)
         self.assertEqual(large["failures"][0]["reason"], "too_large")
+        self.page.evaluate("""() => {
+          document.querySelector('a[href="/article"]').outerHTML =
+            '<p>官网参考 <a title="autolink" href="https://link.wtturl.cn/?target=https%3A%2F%2Fwww.python.org%2F&scene=1">https://www.python.org/</a></p>';
+        }""")
+        link = rich.collect_rich(self.db, "convA", "answer-A")["sources"][0]
+        self.assertEqual(link["title"], "https://www.python.org/")
+        self.assertEqual(link["context"], "官网参考 https://www.python.org/")
+        self.assertEqual(link["via"], "link.wtturl.cn")
+
+    def test_only_the_current_reply_can_name_a_file_on_a_button(self):
+        from doubao_client_mcp.cdp_client import DoubaoCDP
+        self.page.evaluate("""() => {
+          for (const id of ['old','answer-A','question']) {
+            const button = document.createElement('button');
+            button.setAttribute('aria-label', 'Open D:/fixture/' + id + '.md');
+            document.querySelector('[data-message-id="'+id+'"]').appendChild(button);
+          }
+        }""")
+        def paths(mid):
+            return json.loads(self.page.evaluate(DoubaoCDP._ART_JS.replace("__ANSWER_ID__", json.dumps(mid))))
+        self.assertEqual(paths("answer-A"), ["D:/fixture/answer-A.md"])
+        self.assertEqual(paths("question"), [])
+        self.assertEqual(paths("missing"), [])
+
+    def test_generated_thumbnail_and_original_share_one_tile(self):
+        self.page.evaluate("""() => {
+          const root = document.querySelector('[data-message-id="answer-A"]');
+          const tile = document.createElement('div');
+          tile.dataset.testid = 'message_image_content';
+          tile.style.cssText = 'position:relative;width:200px;height:130px';
+          const images = [root.querySelector('img[alt="生成图"]'), root.querySelector('#blob')];
+          for (const image of images) {
+            image.style.cssText = 'position:absolute;inset:0;width:200px;height:130px';
+            tile.appendChild(image);
+          }
+          root.appendChild(tile);
+        }""")
+        result = rich.collect_rich(self.db, "convA", "answer-A")
+        self.assertEqual([m["index"] for m in result["media"]], [1, 2, 3])
 
     def test_video(self):
         self.page.evaluate("""async () => {
@@ -243,6 +373,60 @@ class BrowserFixture(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["artifacts"][0]["kind"], "video")
         self.assertEqual(Path(result["artifacts"][0]["path"]).suffix, ".webm")
+        # Some Chromium builds expose a Media record but cannot return its bytes.
+        sample = Path(result["artifacts"][0]["path"]).read_bytes()
+        def route_video(r):
+            self.requests.append((r.request.url, r.request.resource_type))
+            r.fulfill(body=sample, content_type="video/webm")
+        self.page.route("https://other.invalid/fixture.webm", route_video)
+        self.page.evaluate("""async () => {
+          const video = document.querySelector('#movie');
+          await new Promise((resolve, reject) => {
+            video.onloadeddata = resolve;
+            video.onerror = () => reject(new Error('Fixture video unavailable'));
+            video.src = 'https://other.invalid/fixture.webm';
+          });
+        }""")
+        before = list(self.requests)
+        self.assertEqual(before[-1][1], "media")
+        result = rich.save_media(self.db, "convA", "answer-A", self.dest, index=5)
+        self.assertEqual(before, self.requests)
+        if result["ok"]:
+            self.assertEqual(Path(result["artifacts"][0]["path"]).read_bytes(), sample)
+        else:
+            self.assertEqual(result["failures"], [dict(index=5, reason="resource_unavailable")])
+            self.assertEqual(len(list(self.dest.iterdir())), 1)
+
+        # Reproduce a desktop card that initially renders only its still frame.
+        # Both media calls are fulfilled in the offline fixture, never on the public network.
+        fake = "https://v42-vdl.doubao.com/fixture.webm"
+        def card(r):
+            self.requests.append((r.request.url, r.request.resource_type))
+            r.fulfill(body=sample, content_type="video/webm",
+                      headers={"Access-Control-Allow-Origin": "*"})
+        self.page.route(fake, card)
+        self.page.evaluate("""(url) => {
+          const root = document.querySelector('[data-message-id="answer-A"]');
+          root.replaceChildren();
+          root.innerHTML = '<div data-testid="message_text_content">Ready</div>' +
+            '<div class="block-video-fixture" style="width:256px;height:128px">' +
+            '<img class="cover-test" src="https://fixture.invalid/still.png"></div>';
+          const block = root.querySelector('.block-video-fixture');
+          block.addEventListener('mouseenter', () => {
+            block.innerHTML = '<video width="256" height="128" muted></video>' +
+              '<div data-testid="edit_image_hover_tag_download_btn"></div>';
+            block.querySelector('video').src = url;
+          }, {once:true});
+        }""", fake)
+        self.page.wait_for_function("document.querySelector('.cover-test')?.naturalWidth === 256")
+        result = rich.collect_rich(self.db, "convA", "answer-A")
+        self.assertEqual(result["media"][0]["source"], "client_preview")
+        self.assertFalse(any(url == fake for url, _ in self.requests))
+        result = rich.save_media(self.db, "convA", "answer-A", self.dest)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["artifacts"][0]["source"], "client_video")
+        self.assertEqual(Path(result["artifacts"][0]["path"]).read_bytes(), sample)
+        self.assertNotIn(fake, json.dumps(result))
 
 
 if __name__ == "__main__":

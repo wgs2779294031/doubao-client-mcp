@@ -90,6 +90,45 @@ class Tests(unittest.TestCase):
             done=srv._invoke("doubao_wait",dict(task_id=item["task_id"]))
             self.assertEqual(done["answer"],"answer"+item["conversation_id"])
 
+    def test_compare_and_collect(self):
+        args = dict(models=["Alpha", "Beta"], question="same", request_id="two")
+        submitted = srv._invoke("doubao_compare", args)
+        self.assertEqual(Window.sent, ["same", "same"])
+        self.assertEqual(submitted, srv._invoke("doubao_compare", args))
+        self.assertEqual([r["model"] for r in submitted["results"]], ["Alpha", "Beta"])
+        tasks = submitted["task_ids"][::-1]
+        cached = srv._invoke("doubao_collect", dict(task_ids=tasks, refresh=False))
+        self.assertEqual(cached["status"], "running")
+        self.assertEqual(cached["done"], 0)
+        done = srv._invoke("doubao_collect", dict(task_ids=tasks))
+        self.assertEqual((done["status"], done["done"]), ("done", 2))
+        self.assertEqual([r["answer"] for r in done["results"]], ["answertest2", "answertest1"])
+        self.assertEqual(Window.sent, ["same", "same"])
+        mixed = srv._invoke("doubao_collect", dict(task_ids=["missing", tasks[0]]))
+        self.assertEqual((mixed["ok"], mixed["done"], mixed["status"]), (False, 1, "partial"))
+        with self.assertRaises(ValueError):
+            srv._invoke("doubao_compare", dict(args, models=["Alpha", "Alpha "]))
+        self.assertEqual(Window.sent, ["same", "same"])
+
+    def test_recover_unknown_requires_matching_bubble(self):
+        job, _ = jobs.reserve(dict(question="test"), "unknown")
+        ctx = dict(question_hash=srv.turn.fingerprint("test"), prior_ids=[], baseline={"file":123})
+        job.update(ctx, dict(ok=False, status="send_unknown"))
+        args = dict(task_id=job.id, action="recover")
+        with self.assertRaises(ValueError):
+            srv._invoke("doubao_task", args)
+        test = Window()
+        test._checked_conversation = lambda cid: self.assertEqual(test.current, cid)
+        test._nodes = lambda: [dict(role="user", id="qtest1", t="something else")]
+        args["conversation_id"] = "test1"
+        with patch.object(srv, "client", return_value=test):
+            self.assertFalse(srv._invoke("doubao_task", args)["ok"])
+            self.assertFalse(jobs.get(job.id).cid)
+            test._nodes = lambda: [dict(role="user", id="qtest1", t="test")]
+            final = srv._invoke("doubao_task", args)
+            self.assertEqual((final["status"], final["answer"]), ("done", "answertest1"))
+        self.assertEqual(Window.sent, [])
+
     def test_prevent_overlap(self):
         r=srv._invoke("doubao_ask",dict(background=True, question="first"))
         cid=r["conversation_id"]

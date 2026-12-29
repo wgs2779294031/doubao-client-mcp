@@ -242,6 +242,8 @@ class DoubaoCDP:
         self.last_env = None
         self.last_permission = None
         self.last_project = None
+        self.last_capabilities = {}
+        self.last_model = None
         self._art_baseline = {}
         self.turn_context = {}
         self.on_turn_update = None
@@ -495,6 +497,9 @@ class DoubaoCDP:
 
     # ---------- 状态查询 ----------
 
+    _LOGIN_JS = """[...document.querySelectorAll('button,[role=button]')].some(
+      e => e.offsetWidth && /^(登录|立即登录|登录豆包|扫码登录)$/.test(e.innerText?.trim()))"""
+
     def status(self) -> dict:
         """检查客户端可用性"""
         info = {
@@ -515,11 +520,10 @@ class DoubaoCDP:
               const input = document.querySelector('[data-testid="chat_input_input"]');
               const ready = !!(input && input.getBoundingClientRect().width &&
                                (input.isContentEditable || input.querySelector('[contenteditable="true"]')));
-              const login = [...document.querySelectorAll('button,[role=button]')].some(
-                e => e.offsetWidth && /^(登录|立即登录|登录豆包|扫码登录)$/.test(e.innerText?.trim()));
+              const login = __LOGIN__;
               return {ready, login, loading: !document.body || document.readyState === 'loading'
                       || (!ready && !login && !document.body.innerText?.trim())};
-            })()""", read_only=True)
+            })()""".replace("__LOGIN__", self._LOGIN_JS), read_only=True)
             info["has_input"] = bool(state.get("ready"))
             info["loading"] = bool(state.get("loading"))
             if not info["loading"] and (state.get("ready") or state.get("login")):
@@ -720,8 +724,8 @@ class DoubaoCDP:
       document.querySelectorAll('[data-testid="message_content"]').forEach(e => {
         const id = e.getAttribute('data-message-id') || '';
         if (!id) return;
-        const bubble = e.querySelector('[data-testid="message_text_content"]');
-        const dom = bubble ? (bubble.innerText || bubble.textContent || '') : '';
+        const dom = [...e.querySelectorAll('[data-testid="message_text_content"]')]
+          .map(b => b.innerText || b.textContent || '').filter(Boolean).join('\n');
         const fib = fiberText(e, id);
         const text = fib.length > dom.length ? fib : dom;
         const r = e.getBoundingClientRect();
@@ -785,12 +789,13 @@ class DoubaoCDP:
                   document.querySelectorAll('[data-testid="message_content"]').forEach(e => {
                     const id = e.getAttribute('data-message-id') || '';
                     if (!id) return;
-                    const b = e.querySelector('[data-testid="message_text_content"]');
+                    const parts = [...e.querySelectorAll('[data-testid="message_text_content"]')]
+                      .map(b => b.innerText || b.textContent || '').filter(Boolean);
                     out.push({id: id,
                               role: (e.closest('.justify-end') ? 'user' : 'assistant'),
                               top: out.length,
-                              text: b ? (b.innerText || b.textContent || '') : '',
-                              kind: b ? 'text' : 'other'});
+                              text: parts.join('\\n'),
+                              kind: parts.length ? 'text' : 'other'});
                   });
                   return JSON.stringify({sh: 0, ch: 0, st: 0, items: out,
                     missing: document.querySelectorAll('[data-testid="message_content"]').length !== out.length});
@@ -1076,86 +1081,76 @@ class DoubaoCDP:
                         "return e ? (e.innerText || '').replace(/\\s+/g, ' ').trim() : '';})()",
                         timeout=6000) or "")
 
-    def list_models(self) -> list:
-        """列出模型菜单里的选项（打开菜单读一遍，然后 Esc 关掉）"""
+    @staticmethod
+    def _model_name(chip):
+        return re.sub(r"\s+(最高|极高|高|中|低)$", "", chip.strip())
+
+    _MODEL_ROWS = r"""[...document.querySelectorAll('[role="menuitem"]')]
+      .filter(e => e.getClientRects().length && !e.disabled &&
+                   e.getAttribute('aria-disabled') !== 'true')
+      .map(e => ({el:e, name:(e.innerText || '').trim().split('\n')[0].trim()}))
+      .filter(i => i.name && !/^(推理强度|思考强度|最高$|极高$|高$|中$|低$)/.test(i.name))"""
+
+    def _close_model_menu(self):
+        for event in ("keyDown", "keyUp"):
+            self._call("Input.dispatchKeyEvent", {
+                "type": event, "windowsVirtualKeyCode": 27,
+                "key": "Escape", "code": "Escape"}, timeout=6000)
+
+    def _open_model_menu(self, timeout=6):
         if not self.ws:
             self.connect()
-        self._trusted_click(self._MODEL_CHIP)
-        deadline = time.time() + 6
-        items = []
+        if not self._trusted_click(self._MODEL_CHIP):
+            raise CDPError("找不到模型菜单")
+        deadline = time.time() + timeout
         while time.time() < deadline:
             time.sleep(0.4)
-            raw = self.ev(
-                "JSON.stringify([...document.querySelectorAll('[role=\"menuitem\"]')]"
-                ".filter(e => e.offsetParent !== null)"
-                ".map(e => (e.innerText || '').replace(/\\s+/g, ' ').trim()))",
-                timeout=5000)
-            try:
-                items = json.loads(raw) if raw else []
-            except Exception:
-                items = []
-            if items:
-                break
-        for t in ("keyDown", "keyUp"):
-            self._call("Input.dispatchKeyEvent", {
-                "type": t, "windowsVirtualKeyCode": 27,
-                "key": "Escape", "code": "Escape"}, timeout=6000)
-        # 「推理强度 最高」这类是同一菜单里的设置项，不是模型，别混进模型列表
-        return [x for x in items if not x.startswith("推理强度")]
+            items = self.ev(self._MODEL_ROWS + ".map(i => i.name)", timeout=5000, read_only=True)
+            if isinstance(items, list) and items:
+                return items
+        self._close_model_menu()
+        raise CDPError("没有读到模型菜单选项")
+
+    def list_models(self) -> list:
+        """各项首行是模型完整名，后续价格和促销行不属于名称。"""
+        items = self._open_model_menu()
+        self._close_model_menu()
+        return items
 
     def select_model(self, name: str, timeout: int = 10) -> dict:
-        """按名字选模型，返回选完后的 chip 文本。
-
-        菜单项是 [role="menuitem"]，innerText 形如
-        「豆包 2.1 Pro 0.65x」「DeepSeek V4.1 Flash 限时优惠 0.01x」，
-        所以用「以模型名开头」来匹配，不要求整串相等。
-        """
+        """只复用完整名称相符的模型。前缀必须在菜单中唯一。"""
         name = (name or "").strip()
         if not name:
             raise CDPError("模型名不能为空")
-        if not self.ws:
-            self.connect()
-
-        before = self.current_model()
-        if before.startswith(name):
+        before = self._model_name(self.current_model())
+        if before == name:
             return {"model": before, "changed": False}
 
-        # 打开菜单
-        self._trusted_click(self._MODEL_CHIP)
-        deadline = time.time() + max(3, timeout // 2)
-        opened = False
-        while time.time() < deadline:
-            time.sleep(0.4)
-            n = self.ev("document.querySelectorAll('[role=\"menuitem\"]').length", timeout=5000)
-            if n:
-                opened = True
-                break
-        if not opened:
-            raise CDPError("模型菜单没有展开，客户端界面可能改版了")
-
-        # 按名字点中对应项
-        ok = self._click_rect(
-            "(() => {"
-            f"const want = {json.dumps(name)};"
-            "const rows = [...document.querySelectorAll('[role=\"menuitem\"]')]"
-            "  .filter(e => e.offsetParent !== null);"
-            "const hit = rows.find(e => (e.innerText || '').replace(/\\s+/g, ' ').trim().startsWith(want));"
-            "if (!hit) return '';"
-            "const r = hit.getBoundingClientRect();"
-            "return JSON.stringify({x: Math.round(r.x + r.width / 2),"
-            " y: Math.round(r.y + r.height / 2)});"
-            "})()")
-        if not ok:
-            self._call("Input.dispatchKeyEvent", {
-                "type": "keyDown", "windowsVirtualKeyCode": 27,
-                "key": "Escape", "code": "Escape"}, timeout=6000)
-            raise CDPError(f"模型列表里没有「{name}」。可先用 doubao_status 看当前模型，"
-                           f"或手动点一次模型按钮确认可选列表")
-
+        items = self._open_model_menu(max(3, timeout // 2))
+        matches = [i for i in items if i == name] or [i for i in items if i.startswith(name)]
+        if len(matches) != 1:
+            self._close_model_menu()
+            raise CDPError("模型名称不存在或不唯一，请使用完整名称。可选模型为 " + "、".join(items))
+        want = matches[0]
+        if before == want:
+            self._close_model_menu()
+            return {"model": before, "changed": False}
+        script = """((want) => {
+          const hits = (__ROWS__).filter(i => i.name === want);
+          if (hits.length !== 1) return '';
+          const e = hits[0].el;
+          e.scrollIntoView({block:'nearest', inline:'nearest', behavior:'instant'});
+          const r = e.getBoundingClientRect();
+          const x = Math.round(r.x + r.width/2), y = Math.round(r.y + r.height/2);
+          return e.contains(document.elementFromPoint(x,y)) ? JSON.stringify({x,y}) : '';
+        })(__NAME__)""".replace("__ROWS__", self._MODEL_ROWS).replace("__NAME__", json.dumps(want))
+        if not self._click_rect(script):
+            self._close_model_menu()
+            raise CDPError("无法确认目标模型选项，未点击")
         time.sleep(0.8)
-        after = self.current_model()
-        if not after.startswith(name):
-            raise CDPError(f"选模型没生效：期望「{name}」，chip 仍显示「{after}」")
+        after = self._model_name(self.current_model())
+        if after != want:
+            raise CDPError(f"选模型没生效：期望「{want}」，chip 仍显示「{after}」")
         return {"model": after, "changed": True, "before": before}
 
     # ---------- 输入区胶囊：执行环境 / 权限 / 项目 ----------
@@ -1429,7 +1424,25 @@ class DoubaoCDP:
 
     # ---------- 附件上传 ----------
 
-    def attach_files(self, paths, wait: int = 20) -> dict:
+    _ATTACHMENT_NAMES_JS = r"""(() => {
+      const el = document.querySelector('[data-testid="chat_input"]');
+      if (!el) return [];
+      const cards = [...el.querySelectorAll(
+        '[data-testid="attachment_area"] [data-testid="attachment_file_item"]')];
+      if (cards.length) return cards.map(c =>
+        (c.querySelector('[data-testid="message_nested_content_file_name"]')?.innerText || '').trim());
+      const lines = [];
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+        const e = n.parentElement;
+        if (e.closest('[contenteditable],textarea,[data-testid="chat_input_input"]')) continue;
+        if (e.getClientRects().length && getComputedStyle(e).visibility === 'visible')
+          lines.push(...n.textContent.split(/\r?\n/).map(s => s.trim()));
+      }
+      return lines;
+    })()"""
+
+    def attach_files(self, paths, wait: int = 20, conversation_id=None, cancel_check=None) -> dict:
         """把本地文件塞进输入框的附件区。
 
         实测：客户端有两个隐藏的 input[type=file]，其中
@@ -1463,22 +1476,18 @@ class DoubaoCDP:
                            "客户端界面可能改版了")
 
         def displayed_names():
-            shown = self.ev("""(() => {
-              const el = document.querySelector('[data-testid="chat_input"]');
-              if (!el) return '';
-              const lines = [];
-              const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-              for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-                const e = n.parentElement;
-                if (e.closest('[contenteditable],textarea,[data-testid="chat_input_input"]')) continue;
-                if (e.getClientRects().length && getComputedStyle(e).visibility === 'visible')
-                  lines.push(n.textContent);
-              }
-              return lines.join('\\n');
-            })()""", timeout=5000, read_only=True) or ""
-            return Counter(line.strip() for line in shown.splitlines() if line.strip())
+            shown = self.ev(self._ATTACHMENT_NAMES_JS, timeout=5000, read_only=True)
+            if isinstance(shown, str):
+                shown = shown.splitlines()
+            if not isinstance(shown, list):
+                raise CDPError("未能核对输入区附件")
+            return Counter(line.strip() for line in shown if line.strip())
 
         before = displayed_names()
+        self._check_cancel(cancel_check)
+        if conversation_id is not None:
+            self._require_empty_input(allow_skill=self.last_capabilities.get("skill"))
+            self._checked_conversation(conversation_id)
         self._call("DOM.setFileInputFiles", {"files": paths, "nodeId": node_id},
                    timeout=30000)
 
@@ -1488,6 +1497,9 @@ class DoubaoCDP:
         pending = wanted
         while time.time() < deadline:
             time.sleep(0.8)
+            self._check_cancel(cancel_check)
+            if conversation_id is not None:
+                self._checked_conversation(conversation_id)
             try:
                 pending = wanted - (displayed_names() - before)
             except CDPError:
@@ -1513,8 +1525,22 @@ class DoubaoCDP:
       const found = Object.create(null);
       const root = document.querySelector('[data-testid="right-panel-container"]')
                 || document.querySelector('[data-testid="samantha_layout_right_side"]');
-      if (!root) return '[]';
-      root.querySelectorAll('*').forEach(e => {
+      // Newer desktops attach the local path to a button in the reply itself.
+      // Never inspect buttons from other messages or arbitrary answer text.
+      const answerId = __ANSWER_ID__;
+      const scan = Array.from(root?.querySelectorAll('*') || []);
+      if (answerId) {
+        const rows = Array.from(document.querySelectorAll('[data-testid=message_content]'))
+          .filter(e => e.closest('[data-message-id]')?.dataset.messageId === answerId && !e.closest('.justify-end'));
+        if (rows.length === 1) {
+          for (const btn of rows[0].querySelectorAll('button[aria-label]')) {
+            const value = btn.getAttribute('aria-label');
+            const path = value.match(/[A-Za-z]:[\\/][^"'<>|?*\r\n]+$/);
+            if (path) found[path[0].replace(/\\/g, '/')] = 1;
+          }
+        }
+      }
+      scan.forEach(e => {
         for (const a of attrs) {
           const v = e.getAttribute(a);
           if (!v) continue;
@@ -1596,21 +1622,32 @@ class DoubaoCDP:
 
     def _match_choice(self, data: dict, want: str):
         want = str(want).strip()
+        if not want:
+            return None
         if want.isdigit():
-            hit = next((c for c in data["choices"] if c["index"] == int(want)), None)
-            if hit:
-                return hit
-        return next((c for c in data["choices"]
-                     if c["title"].startswith(want) or want in c["title"]), None)
+            hits = [c for c in data["choices"] if c["index"] == int(want)]
+            if not hits:
+                raise CDPError(f"当前题目没有序号 {want}，未提交自定义答案")
+        else:
+            hits = [c for c in data["choices"] if c["title"] == want]
+            if not hits:
+                hits = [c for c in data["choices"] if c["title"].startswith(want)]
+        if len(hits) > 1:
+            raise CDPError("有多个选项匹配，请使用唯一的序号或完整标题")
+        return hits[0] if hits else None
 
     def _click_label(self, index: int) -> bool:
         pos = self.ev(
             "(() => {"
             "const fs = document.querySelector('[class*=\"interaction-options\"]');"
-            "const ls = [...fs.querySelectorAll('label')];"
+            "if (!fs) return '';"
+            "const ls = [...fs.querySelectorAll('label')].filter(e => "
+            "(e.innerText || '').split('\\n').some(s => s.trim() && !/^\\d+$/.test(s.trim())));"
             f"const l = ls[{index - 1}];"
             "if (!l) return '';"
             "const r = l.getBoundingClientRect();"
+            "if (!r.width || !r.height || !l.contains(document.elementFromPoint("
+            "r.x + r.width / 2, r.y + r.height / 2))) return '';"
             "return JSON.stringify({x: Math.round(r.x + r.width / 2),"
             " y: Math.round(r.y + r.height / 2)});"
             "})()", timeout=6000)
@@ -1685,7 +1722,12 @@ class DoubaoCDP:
 
         def prepare(picked):
             # 选择可能直接提交，必须在点击前保存基线。
-            before = turn.baseline(self._nodes())
+            nodes = self._nodes()
+            ctx = self.turn_context
+            if (ctx.get("question_id") or ctx.get("question_hash") or ctx.get("after_choice")):
+                if not turn.observe(dict(ctx), nodes)[0]:
+                    raise CDPError("当前题目不属于原任务或消息尚未加载，未点击")
+            before = turn.baseline(nodes)
             before["picked_hash"] = turn.fingerprint(picked)
             self._verify_panel(cid, data, cancel_check)
             self.turn_context["after_choice"] = before
@@ -1707,11 +1749,14 @@ class DoubaoCDP:
         if not data.get("multi") and len(hits) > 1:
             raise CDPError("这是单选面板，只能选一个")
 
+        if len({h["index"] for h in hits}) != len(hits):
+            raise CDPError("请勿重复选择同一选项")
         picked = "、".join(h["title"] for h in hits)
         prepare(picked)
         for h in hits:
             self._verify_panel(cid, data, cancel_check)
-            if not self._click_label(h["index"]):
+            # 题面序号可能不连续，点击应按与读题一致的 DOM 顺序定位。
+            if not self._click_label(data["choices"].index(h) + 1):
                 raise CDPError(f"点不到选项 {h['index']}{h['title']}")
 
         if not data.get("multi"):
@@ -1870,8 +1915,7 @@ class DoubaoCDP:
             raise CDPError("客户端任务状态不完整")
         # 计时器是最可靠的判据；有些版本在「继续处理任务中」阶段不显示计时器，
         # 但停止按钮还在，这时也算在跑，否则会误判成干完了。
-        st["working"] = bool(st.get("timer")) or (
-            bool(st.get("phase")) and bool(st.get("break_visible")))
+        st["working"] = bool(st.get("timer") or st.get("break_visible"))
         st.setdefault("timer", "")
         st.setdefault("phase", "")
         st.setdefault("seconds", None)
@@ -1896,62 +1940,20 @@ class DoubaoCDP:
                 return True
         return False
 
-    _CHIP_TIDS = ("chat_input_action_model", "chat_input_action_mode",
-                  "upload_file_button", "chat_input_send_button",
-                  "chat_input_question_close_button")
-
     def _composer_right_button(self) -> dict:
-        """找输入框那一栏里的「停止」控件。
-
-        实测：生成时右端那个圆钮是 **div，不是 button**，所以按 button 找永远找不到；
-        它在部分版本里有 testid `chat_input_local_break_button`（没有 aria-label）。
-        先按 testid 精确命中；命中不了再按位置兜底（模型胶囊右边、非胶囊类的可见控件），
-        避免误点左边的「更多」菜单。
-        """
-        blacklist = json.dumps(list(self._CHIP_TIDS))
+        """只有可见、未被遮挡且能确认身份的停止按钮才允许点击。"""
         pos = self.ev("""(() => {
-          const bad = %s;
-          const pack = (e, kind) => {
-            const r = e.getBoundingClientRect();
-            return JSON.stringify({
-              x: Math.round(r.x + r.width / 2),
-              y: Math.round(r.y + r.height / 2),
-              tid: e.getAttribute('data-testid') || '',
-              aria: e.getAttribute('aria-label') || '',
-              kind: kind});
-          };
-          const brk = [...document.querySelectorAll('[data-testid*="break_button"]')]
-            .find(e => e.offsetParent !== null
-                    && e.getBoundingClientRect().width > 16);
-          if (brk) return pack(brk, 'break');
-
-          const inp = document.querySelector('[data-testid="chat_input_input"]');
-          if (!inp) return '';
-          let box = inp;
-          for (let i = 0; i < 10 && box.parentElement; i++) {
-            box = box.parentElement;
-            if (box.querySelector('[data-testid="chat_input_send_button"]')) break;
-          }
-          const chip = box.querySelector('[data-testid="chat_input_action_model"]');
-          const edge = chip ? chip.getBoundingClientRect().right : 0;
-          const cands = [...box.querySelectorAll('button, [role="button"], [class*="cursor-pointer"]')]
-            .filter(b => {
-              const r = b.getBoundingClientRect();
-              if (r.width < 20 || r.height < 20 || b.offsetParent === null) return false;
-              if (r.x < edge - 8) return false;
-              const tid = b.getAttribute('data-testid') || '';
-              if (bad.indexOf(tid) >= 0) return false;
-              return true;
-            }).sort((a, b) => b.getBoundingClientRect().x - a.getBoundingClientRect().x);
-          if (!cands.length) return '';
-          return pack(cands[0], 'pos');
-        })()""" % blacklist, timeout=6000)
-        if not pos:
-            return {}
-        try:
-            return json.loads(pos)
-        except Exception:
-            return {}
+          const buttons = [...document.querySelectorAll('[data-testid*="break_button"]')]
+            .filter(e => e.offsetParent !== null && !e.disabled &&
+                    e.getAttribute('aria-disabled') !== 'true' &&
+                    e.getBoundingClientRect().width > 16);
+          if (buttons.length !== 1) return '';
+          const e = buttons[0], r = e.getBoundingClientRect();
+          const x = Math.round(r.x + r.width / 2), y = Math.round(r.y + r.height / 2);
+          if (!e.contains(document.elementFromPoint(x, y))) return '';
+          return JSON.stringify({x, y, tid:e.getAttribute('data-testid'), kind:'break'});
+        })()""", timeout=6000, read_only=True)
+        return json.loads(pos) if pos else {}
 
     def _click_at(self, x: int, y: int) -> None:
         """在页面上发一次真鼠标点击（React 只认这种，JS 的 click() 常常不灵）"""
@@ -1962,62 +1964,14 @@ class DoubaoCDP:
             time.sleep(0.15)
 
     def stop_generation(self) -> dict:
-        """尽力停掉当前正在跑的任务。
-
-        踩过的坑：
-          - 生成时右端那个停止钮是 div 不是 button，按 button 找永远找不到；
-            它有 testid `chat_input_local_break_button`，没有 aria-label。
-          - 界面上任何含「停止」的文本节点都可能命中历史消息，不能盲点，
-            只认真能点的元素（button / role=button / cursor-pointer）。
-          - 「继续处理任务中」阶段可能只有停止钮、没有计时器，
-            所以判「还在跑」要两个信号一起看。
-        顺序：精确 testid → 可点的「停止」类元素 → 位置兜底 → Esc。
-        每步点完都要等界面真的静下来才算成功。
-        """
+        """停止按钮消失时可能已完成。不按位置猜测，不向其他控件发送 Esc。"""
         if not self.ws:
             self.connect()
-
         btn = self._composer_right_button()
-        if btn.get("kind") == "break":
-            self._click_at(btn["x"], btn["y"])
-            if self._wait_not_working(8):
-                return {"stopped": True, "method": "break-button", "button": btn}
-            return {"stopped": False, "method": "break-button", "button": btn,
-                    "note": "点了停止按钮，但界面还在跑"}
-
-        clicked = self._click_rect(
-            "(() => {"
-            "const hit = [...document.querySelectorAll("
-            "  'button, [role=\"button\"], [class*=\"cursor-pointer\"]')].find(e => {"
-            "  if (e.offsetParent === null) return false;"
-            "  const a = e.getAttribute('aria-label') || '';"
-            "  const t = (e.innerText || '').trim();"
-            "  if (!/停止|中断|终止/.test(a) && !(t && t.length < 8 && /停止|中断|终止/.test(t))) return false;"
-            "  const r = e.getBoundingClientRect();"
-            "  return r.width > 0 && r.height > 0;"
-            "});"
-            "if (!hit) return '';"
-            "const r = hit.getBoundingClientRect();"
-            "return JSON.stringify({x: Math.round(r.x + r.width / 2),"
-            " y: Math.round(r.y + r.height / 2)});"
-            "})()")
-        if clicked:
-            if self._wait_not_working(5):
-                return {"stopped": True, "method": "click"}
-            return {"stopped": False, "method": "click",
-                    "note": "点到了「停止」类按钮，但界面还在跑"}
-
-        if btn:
-            self._click_at(btn["x"], btn["y"])
-            if self._wait_not_working(6):
-                return {"stopped": True, "method": "click-right", "button": btn}
-
-        for t in ("keyDown", "keyUp"):
-            self._call("Input.dispatchKeyEvent", {
-                "type": t, "windowsVirtualKeyCode": 27,
-                "key": "Escape", "code": "Escape"}, timeout=6000)
-        return {"stopped": self._wait_not_working(4), "method": "escape",
-                "note": "没认出停止按钮，已发 Esc；是否真的停下以界面为准"}
+        if btn.get("kind") != "break":
+            return {"stopped": False, "note": "没有确认正在生成的停止按钮，未点击"}
+        self._click_at(btn["x"], btn["y"])
+        return {"stopped": self._wait_not_working(8), "method": "break-button", "button": btn}
 
     def _checked_conversation(self, expected=None):
         conv = self.current_conversation()
@@ -2070,7 +2024,8 @@ class DoubaoCDP:
             ctx.pop(key, None)
         ctx.update(turn.baseline(before), baseline=self._art_baseline,
                    started_at=time.time(), conversation_id=cid, question_id="",
-                   question_hash=turn.fingerprint(question), confirmed=False)
+                   question_hash=turn.fingerprint(question), confirmed=False,
+                   attachment_hashes=turn.attachment_hashes(self._attached_names()))
         self._save_turn()
         self._check_cancel(cancel_check)
         self._checked_conversation(cid)
@@ -2101,7 +2056,7 @@ class DoubaoCDP:
         started = time.time()
         early = sending and timeout == 0
         deadline = started + (20 if early else timeout)
-        previous, stable_since, quiet = None, started, 0
+        previous, stable_since, quiet, elapsed = None, started, 0, 0
         state, text, visible = {}, "", False
         observed_cid = cid
         conv = {}
@@ -2121,7 +2076,8 @@ class DoubaoCDP:
                 if cancel_check and cancel_check():
                     if cid and ctx.get("confirmed"):
                         try:
-                            if turn.observe(ctx, self._nodes())[0]:
+                            if (turn.observe(ctx, self._nodes())[0]
+                                    and self.task_state().get("break_visible")):
                                 self._checked_conversation(cid)
                                 self.last_stop = self.stop_generation()
                         except Exception as exc:
@@ -2162,11 +2118,18 @@ class DoubaoCDP:
                 quiet = 0
             if check is not None:
                 if visible and text and check(text):
-                    return dict(ok=True, text=text, reason="", seconds=elapsed)
-                if text and now - stable_since >= stable_seconds:
+                    # 豆包有时先渲染完整命令输出，稍后才解锁下一次发送。
+                    state = self.task_state()
+                    self._checked_conversation(cid)
+                    if not state.get("break_visible"):
+                        return dict(ok=True, text=text, reason="", seconds=elapsed)
+                elif text and now - stable_since >= stable_seconds:
                     return dict(ok=False, text=text, reason="stable", seconds=elapsed)
             elif visible or not sending:
                 state = self.task_state()
+                if visible and nodes and nodes[-1].get("media_pending"):
+                    # 生成服务会先发一条含预计时间的回执，停止按钮消失后素材仍在排队。
+                    state = dict(state, working=True, phase="正在等待生成的媒体", media_pending=True)
                 self._checked_conversation(cid)
                 if on_progress:
                     try:
@@ -2178,7 +2141,12 @@ class DoubaoCDP:
                     break
                 if quiet >= 3 and now - stable_since >= settle:
                     arts = self._turn_artifacts(cid)
-                    if text.strip() or arts:
+                    media_ready = False
+                    if not (text.strip() or arts) and ctx.get("answer_id") and any(
+                            n.get("media") and turn.message_id(n) == ctx["answer_id"] for n in nodes):
+                        from .rich import collect_rich
+                        media_ready = bool(collect_rich(self, cid, ctx["answer_id"]).get("media"))
+                    if text.strip() or arts or media_ready:
                         # 文件面板和正文不在同一次 CDP 读取内。交付前复核归属和流式尾部。
                         still_visible, final = turn.observe(ctx, self._nodes())
                         self._checked_conversation(cid)
@@ -2268,7 +2236,7 @@ class DoubaoCDP:
         # 用户草稿和上次未发送的文字都留在原处，避免拼接或覆盖。
         self._check_cancel(self._send_cancel)
         self._checked_conversation(self._sending_to)
-        self._require_empty_input()
+        self._require_empty_input(allow_skill=self.last_capabilities.get("skill"))
 
         got = 0
         for _ in range(3):
@@ -2330,31 +2298,36 @@ class DoubaoCDP:
             self._save_turn()
         self._check_cancel(self._send_cancel)
         self._checked_conversation(self._sending_to)
-        draft = self.ev(f"""(() => {{
-          const el = {self._INPUT_SEL};
-          if (!el || !el.contains(document.activeElement)) return '';
-          return el.innerText || el.textContent || '';
-        }})()""", timeout=5000)
-        if not draft or turn.fingerprint(draft) != turn.fingerprint(question):
-            raise CDPError("回车前输入框内容或焦点已变化，已停止发送")
+        if self.last_capabilities:
+            from .capabilities import verify_capabilities
+            verify_capabilities(self, cancel_check=self._send_cancel, **self.last_capabilities)
+            self._checked_conversation(self._sending_to)
+        self._check_cancel(self._send_cancel)
+        args = dict(cid=self._sending_to, question=question,
+                    skill=self.last_capabilities.get("skill"), files=self._attached_names(),
+                    model=(self.last_model or {}).get("model"), env=(self.last_env or {}).get("env"))
+        # 把会话、焦点、正文和点击放在同一次页面执行里，避免核对后才切页。
         self._enter_attempted = True
-        # 新版输入框有独立发送按钮，避免 Enter 后的 char 事件把正文带回新草稿。
-        action = self.ev("""(() => {
-          const box = document.querySelector('[data-testid=chat_input]');
-          const button = box?.querySelector('[data-testid=chat_input_send_button]');
-          if (!button) return 'absent';
-          if (!button.offsetWidth || button.disabled || button.getAttribute('aria-disabled') === 'true')
-            return 'disabled';
-          button.click();
-          return 'clicked';
-        })()""")
+        action = self.ev(self._SEND_JS.replace("__ARGS__", json.dumps(args)))
         if action == "clicked":
             return
-        if action == "disabled":
+        errors = {
+            "disabled": "发送按钮不可用，未发送，已保留输入内容",
+            "conversation_changed": "发送前会话已切换，未点击",
+            "login_required": "客户端提示登录，未发送",
+            "draft_changed": "发送前输入框内容或焦点已变化，未发送",
+            "attachments_changed": "发送前附件发生变化，未发送",
+            "settings_changed": "发送前模型或执行环境已变化，未发送",
+        }
+        if action in errors:
             self._enter_attempted = False
-            raise CDPError("发送按钮不可用，未发送，已保留输入内容")
+            raise CDPError(errors[action])
         if action != "absent":
             raise SendUnknown("未获得发送按钮状态，请核对会话，勿重复发送", self._sending_to)
+        self._enter_attempted = False
+        self._check_cancel(self._send_cancel)
+        self._checked_conversation(self._sending_to)
+        self._enter_attempted = True
         for t in ("keyDown", "keyUp"):
             self._call("Input.dispatchKeyEvent", {
                 "type": t,
@@ -2367,22 +2340,79 @@ class DoubaoCDP:
             })
             time.sleep(0.12)
 
-    def _require_empty_input(self):
-        safe = self.ev("""(() => {
+    _ATTACHED_JS = """[...document.querySelectorAll(
+      '[data-testid="chat_input"] :is([data-attachment-id],[data-file-name],[data-testid="chat_input_attachment_item"],' +
+      '[data-testid="attachment_area"] [data-testid="attachment_file_item"],' +
+      '[data-testid="attachment_area"] [data-testid="carousel-item"])'
+    )].some(e => e.getClientRects().length)"""
+
+    _SEND_JS = r"""(({cid,question,skill,files,model,env}) => {
+      const path = location.pathname.replace(/\/+$/, '');
+      if (path !== (cid ? '/chat/' + cid : '/chat')) return 'conversation_changed';
+      if (__LOGIN__) return 'login_required';
+      const el = document.querySelector('[data-testid="chat_input_input"]');
+      if (!el || !el.contains(document.activeElement)) return 'draft_changed';
+      const copy = el.cloneNode(true);
+      const tag = copy.querySelector('.node-mention[contenteditable=false]');
+      if (skill && tag?.textContent.trim() === skill) tag.remove();
+      copy.querySelectorAll('.ProseMirror-widget').forEach(e => e.remove());
+      const norm = s => (s || '').replace(/\s+/g, '');
+      if (copy.querySelector('.node-mention') || !norm(question) ||
+          norm(copy.textContent) !== norm(question)) return 'draft_changed';
+      const chip = tid => (document.querySelector('[data-testid="' + tid + '"]')?.innerText || '')
+                           .replace(/\s+/g, ' ').trim();
+      if ((model && chip('chat_input_action_model').replace(/\s+(最高|极高|高|中|低)$/, '') !== model) ||
+          (env && chip('chat_input_action_mode') !== env)) return 'settings_changed';
+      if (files.length) {
+        const names = __ATTACHMENT_NAMES__;
+        const cards = document.querySelectorAll(
+          '[data-testid="chat_input"] [data-testid="attachment_area"] [data-testid="attachment_file_item"]');
+        if (cards.length && cards.length !== files.length) return 'attachments_changed';
+        for (const name of files) {
+          const i = names.indexOf(name);
+          if (i < 0) return 'attachments_changed';
+          names.splice(i, 1);
+        }
+      } else if (__ATTACHED__) return 'attachments_changed';
+      const box = document.querySelector('[data-testid=chat_input]');
+      const button = box?.querySelector('[data-testid=chat_input_send_button]');
+      if (!button) return 'absent';
+      if (!button.offsetWidth || button.disabled || button.getAttribute('aria-disabled') === 'true')
+        return 'disabled';
+      button.click();
+      return 'clicked';
+    })(__ARGS__)""".replace("__LOGIN__", _LOGIN_JS).replace(
+        "__ATTACHMENT_NAMES__", _ATTACHMENT_NAMES_JS).replace("__ATTACHED__", _ATTACHED_JS)
+
+    def _attached_names(self):
+        return [os.path.basename(p) for p in (self.last_attachments or {}).get("attached", [])]
+
+    def _require_empty_input(self, allow_skill=None):
+        safe = self.ev("""(({skill, files}) => {
+          if (__LOGIN__) return 'login_required';
+          if (!files.length && (__ATTACHED__)) return false;
           const box = document.querySelector('[data-testid=chat_input_input]');
           const el = box?.querySelector('[contenteditable=true]') || box;
-          return !!el && !(el.innerText || '').trim() &&
-                 !el.querySelector('.node-mention,img:not(.ProseMirror-separator),video,[data-attachment-id]');
-        })()""", read_only=True)
-        if not safe:
-            raise CDPError("输入框中已有草稿或尚未就绪，已保留原内容并停止发送")
+          if (!el) return false;
+          const copy = el.cloneNode(true);
+          const tag = copy.querySelector('.node-mention[contenteditable=false]');
+          if (skill && tag?.textContent.trim() === skill) tag.remove();
+          return !(copy.textContent || '').trim() &&
+                 !copy.querySelector('.node-mention,img:not(.ProseMirror-separator),video,[data-attachment-id]');
+        })(__ARGS__)""".replace("__LOGIN__", self._LOGIN_JS).replace(
+            "__ATTACHED__", self._ATTACHED_JS).replace("__ARGS__", json.dumps(
+                dict(skill=allow_skill, files=self._attached_names()))), read_only=True)
+        if safe == "login_required":
+            raise CDPError("客户端提示登录，已停止发送")
+        if safe is not True:
+            raise CDPError("输入框中已有草稿、附件或尚未就绪，已保留原内容并停止发送")
 
     def ask(self, question: str, timeout: int = 300,
             wait_settle: int = 6, conversation_id: str = None,
             cancel_check=None, mode: str = None,
             model: str = None, files=None,
             env: str = None, permission: str = None, project: str = None,
-            on_progress=None) -> str:
+            on_progress=None, workbench="", skill="", reasoning="", web_search=None) -> str:
         """
         发一条消息并等待回复
 
@@ -2399,38 +2429,81 @@ class DoubaoCDP:
                给了就在发送前点开模型菜单选一次，选不中直接报错，不猜。
         files: 可选，本地文件路径列表，先作为附件塞进输入框再提问
                （图片/PDF/Word/Excel/代码等，格式以客户端的 accept 列表为准）
-        env: 可选，执行环境 "local" / "cloud"，或设备名。只在新建页有效。
+        env: 新建时选择执行环境，已有会话要求与指定的 "local" / "cloud" 或设备名相符。
         permission: 可选，权限档位 "ask" / "auto" / "all"。只在新建页有效。
         project: 可选，把这条任务归到哪个项目下。只在新建页有效。
         """
         if not self.ws:
             self.connect()
 
+        from .capabilities import select_capabilities
+
         self._check_cancel(cancel_check)
+        self.last_capabilities = {}
+        self.last_model = None
+        self.last_attachments = None
+        self.last_env = None
+        if workbench and (conversation_id or mode != "work"):
+            raise CDPError("工作台只可用于新建工作任务")
         # 指定会话：先切过去，再走原来的发送流程
         if conversation_id:
             self.open_conversation(conversation_id)
         elif mode:
-            self.ensure_new_page(mode)
+            active_workbench = self.ev("""(() => {
+              if (!location.pathname.replace(/\\/$/, '').endsWith('/chat')) return '';
+              return document.querySelector('[data-testid=current-workbench-chip]')?.innerText?.trim() || '';
+            })()""", read_only=True)
+            if active_workbench and active_workbench != workbench:
+                raise CDPError("当前新建页已有其他工作台，请先退出工作台")
+            active_skill = self.ev("""(() => {
+              if (location.pathname.replace(/\\/$/, '') !== '/chat') return '';
+              return document.querySelector('[data-testid=skill_input_exit_button]')?.innerText?.trim() || '';
+            })()""", read_only=True)
+            if isinstance(active_skill, str) and active_skill and (active_skill != skill or mode != "chat"):
+                raise CDPError("当前输入框已有其他技能，请先退出该技能")
+            if not active_workbench and not (isinstance(active_skill, str) and active_skill):
+                self.ensure_new_page(mode)
 
-        cid = self._checked_conversation(conversation_id or None).get("conversation_id") or ""
+        expected = conversation_id or ("" if mode else None)
+        cid = self._checked_conversation(expected).get("conversation_id") or ""
 
         self._require_empty_input()
+        if workbench:
+            self.last_capabilities.update(select_capabilities(
+                self, workbench=workbench, cancel_check=cancel_check))
+            self._checked_conversation(cid)
         # 这几项都是新建页上的胶囊，顺序有讲究：项目会改工作目录，
         # 环境可能换一台机器，权限跟着环境走，模型最后按当前环境再挑。
         if project and not conversation_id:
             self.last_project = self.set_project(project)
-        if env and not conversation_id:
+        if env and conversation_id:
+            expected_env = self._ENV_ALIASES.get(env.strip().lower(), env.strip())
+            active_env = self.current_env()
+            self._checked_conversation(cid)
+            if not active_env or active_env != expected_env:
+                raise CDPError("已有会话执行环境不匹配或无法核实，已停止发送")
+            self.last_env = {"env": active_env, "changed": False}
+        elif env:
             self.last_env = self.set_env(env)
         if permission and not conversation_id:
             self.last_permission = self.set_permission(permission)
 
         if model:
-            self.select_model(model)
+            self.last_model = self.select_model(model)
+        if skill or reasoning or web_search is not None:
+            self._checked_conversation(cid)
+            self.last_capabilities.update(select_capabilities(
+                self, skill=skill, reasoning=reasoning, web_search=web_search, cancel_check=cancel_check))
+        if self.last_capabilities:
+            self.turn_context["capabilities"] = self.last_capabilities
+        if model:
+            self.turn_context["model"] = self.last_model["model"]
+        if self.last_env:
+            self.turn_context["env"] = self.last_env
 
         if files:
             self._checked_conversation(cid)
-            self.last_attachments = self.attach_files(files)
+            self.last_attachments = self.attach_files(files, conversation_id=cid, cancel_check=cancel_check)
 
         if not self.ev(f"!!({self._INPUT_SEL})", read_only=True):
             raise CDPError("找不到输入框，客户端界面可能未就绪或是登录页")
@@ -2463,20 +2536,30 @@ class DoubaoCDP:
         return self._poll_turn(timeout, poll, cancel_check, sending=True, check=check,
                                stable_seconds=stable_seconds)
 
-    _NODES_JS = """
+    _NODES_JS = r"""
     (() => {
       // 保留空的用户气泡和占位块，以免把它们前面的旧回复当作末条。
       let rows = [...document.querySelectorAll('[data-testid="message_content"]')];
       if (!rows.length)
         rows = [...document.querySelectorAll('[data-testid="message_text_content"]')];
       return JSON.stringify(rows.map((el, i) => {
-        const bubble = el.querySelector('[data-testid="message_text_content"]') ||
-                       (el.matches('[data-testid="message_text_content"]') ? el : null);
-        const t = bubble ? (bubble.innerText || bubble.textContent || '') : '';
+        const contents = el.matches('[data-testid="message_text_content"]') ? [el] :
+                         [...el.querySelectorAll('[data-testid="message_text_content"]')];
+        const parts = contents.map(b => b.innerText || b.textContent || '').filter(Boolean);
+        const t = parts.join('\n');
         const owner = el.closest('[data-message-id]');
         const id = owner ? owner.getAttribute('data-message-id') : '';
         const role = el.closest('.justify-end') ? 'user' : 'assistant';
-        return {id, role, t, i, len: t.length};
+        const media = role === 'assistant' && !!el.querySelector('img,video');
+        const items = [...el.querySelectorAll(
+          '[data-testid="message_attachment_grid"] [data-testid="attachment_file_item"]')];
+        const attachment_names = items.map(item =>
+          (item.querySelector('[data-testid="message_nested_content_file_name"]')?.innerText || '').trim());
+        const media_pending = role === 'assistant' && parts.slice(1).some(s =>
+          /^本次使用.{1,100}生成，.{1,60}(?:视频|图片)生成好后，我会主动发送给你/.test(s.trim()))
+          && !el.querySelector('video,[data-testid=message_video_content],[data-testid=message_image_content]');
+        return {id, role, t, i, len:t.length, media, media_pending,
+                attachment_names, attachment_count:items.length};
       }));
     })()
     """

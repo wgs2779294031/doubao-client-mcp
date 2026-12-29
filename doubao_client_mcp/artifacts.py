@@ -39,7 +39,9 @@ def _redirected(path):
 
 def _panel_paths(db):
     try:
-        raw = db.ev(db._ART_JS, timeout=10000, read_only=True)
+        context = getattr(db, "turn_context", {}) or {}
+        script = db._ART_JS.replace("__ANSWER_ID__", json.dumps(context.get("answer_id") or ""))
+        raw = db.ev(script, timeout=10000, read_only=True)
         paths = json.loads(raw) if raw else []
     except Exception:
         return []

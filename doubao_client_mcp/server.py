@@ -37,7 +37,7 @@ from .cdp_client import (DoubaoCDP, CDPError, CancelledError, StillRunning,
 from . import __version__ as SERVER_VERSION
 from .cloud_fetch import CloudFetchError
 from .cloud_transfer import transfer
-from . import jobs, turn, instances, rich, cloud_cache
+from . import jobs, turn, instances, rich, cloud_cache, usage, history_search, capabilities
 from .runtime import load_turn, save_turn, window_lock, port_number
 
 # Only legacy versions use initialize. Modern requests negotiate per request.
@@ -441,9 +441,10 @@ _SCHEMAS["doubao_launch"]["isolated"] = {"type": "boolean", "default": False,
 _register("doubao_tasks", "列出本机已登记的后台任务，不切换窗口，不读取对话正文。",
           {"limit": {"type": "integer", "default": 30}, "status": {"type": "string"}})
 _register("doubao_task", "读取已保存的任务。refresh 回到原会话收取进度或结果，cancel 尝试停止本轮，"
+          "recover 仅核对送达不明的原消息，需明确提供 conversation_id。"
           "forget 仅清除本机任务记录和请求号，不停止或删除豆包会话。",
           {"task_id": _TID, "action": {"type": "string", "default": "get",
-           "enum": ["get", "refresh", "cancel", "forget"]},
+           "enum": ["get", "refresh", "recover", "cancel", "forget"]}, "conversation_id": _CID,
            "timeout": {"type": "integer", "default": 8}}, ["task_id"])
 _register("doubao_batch", "串行操作同一窗口，分别派发多个后台任务。按原顺序返回任务号，"
           "可用任务号分别续等。需要为每个任务提供 question。",
@@ -467,6 +468,46 @@ _register("doubao_media", "将该条助手消息中可取回的图片或视频�
           _REPLY, dest={"type": "string", "description": "保存目录，默认 ~/Doubao/media/会话ID"},
           index={"type": "integer", "minimum": 0, "default": 0, "description": "序号从 1 开始，0 表示全部"},
           max_bytes={"type": "integer", "minimum": 1, "default": rich.DEFAULT_MEDIA_BYTES}))
+
+
+_ABILITY = {
+    "workbench": {"type": "string", "description": "新建 work 任务时指定完整工作台名"},
+    "skill": {"type": "string", "description": "输入区中的可用技能全名。不自动安装或授权"},
+    "reasoning": {"type": "string", "description": "推理强度，先查 doubao_capabilities",
+                  "enum": ["低", "中", "高", "极高", "最高", "low", "medium", "high", "xhigh", "max"]},
+    "web_search": {"type": "boolean", "description": "要求设置联网开关。没有可核验的开关时不发送"}
+}
+_SCHEMAS["doubao_ask"].update(_ABILITY)
+_register("doubao_capabilities", "检查当前输入区可用的技能、工作台、推理强度和联网开关。"
+          "工作台列表需在空白工作页检查，期间会切页后返回。", {})
+_register("doubao_search", "在指定会话或侧栏可见的最近几个会话中检索文字。"
+          "会临时切换窗口，返回匹配片段和消息 ID，不建立本地索引。", {
+    "query": {"type": "string", "minLength": 1},
+    "conversation_ids": {"type": "array", "items": _CID, "minItems": 1},
+    "limit": {"type": "integer", "minimum": 1, "default": 20},
+    "max_conversations": {"type": "integer", "minimum": 1, "default": 5}
+}, ["query"])
+_register("doubao_export", "按消息 ID 增量导出指定会话正文。仅完整扫描成功才写 JSON 或 Markdown 文件。", {
+    "conversation_id": _CID, "destination": {"type": "string", "description": "目标 .md 或 .json 的本机绝对路径"},
+    "after_message_id": {"type": "string", "description": "从这条消息之后开始，不含该条"}
+}, ["conversation_id", "destination"])
+_register("doubao_usage", "查看本机按自然日汇总的调用次数、状态和耗时，不估算费用。"
+          "clear=true 清除全部用量统计。", {
+    "days": {"type": "integer", "default": 7, "minimum": 1, "maximum": 3660},
+    "clear": {"type": "boolean", "default": False}
+})
+_compare_props = {k: _SCHEMAS["doubao_ask"][k] for k in
+                  ("question", "env", "mode", "reasoning", "web_search", "files", "request_id")}
+_register("doubao_compare", "把同一问题按模型分别派到新会话，返回有序任务号。"
+          "每个模型各发送一次，可能消耗多份额度。可用 doubao_collect 一并收取。", dict(
+    _compare_props, models={"type": "array", "items": {"type": "string", "minLength": 1},
+                            "minItems": 2, "uniqueItems": True}), ["question", "models"])
+_register("doubao_collect", "按提交顺序收取一批任务。已完成的直接用本机结果。"
+          "未完成的逐一回到目标会话检查，每项最多等待 timeout 秒。", {
+    "task_ids": {"type": "array", "items": _TID, "minItems": 1},
+    "timeout": {"type": "integer", "minimum": 0, "default": 8},
+    "refresh": {"type": "boolean", "default": True}
+}, ["task_ids"])
 
 
 def client():
@@ -519,6 +560,7 @@ def _pending(exc, cid=""):
 
 def _turn(operation, cid="", restore=False, resume=False, job=None, task_id=""):
     """Share one lifecycle for ask, wait and choose, including recovery metadata."""
+    db = None
     try:
         if task_id:
             job = jobs.get(task_id)
@@ -536,6 +578,10 @@ def _turn(operation, cid="", restore=False, resume=False, job=None, task_id=""):
             if resume and not job:
                 job = jobs.active(cid)
             ctx = job.context if job else load_turn(cid) if resume else {}
+            if not resume:
+                ctx["managed_send"] = True
+            elif not ctx:
+                ctx["observed_only"] = True
             if job:
                 ctx["task_id"] = job.id
             if cid:
@@ -577,7 +623,7 @@ def _turn(operation, cid="", restore=False, resume=False, job=None, task_id=""):
                 result["artifact_dir"] = dirs.pop() if len(dirs) == 1 else None
                 if not job:
                     save_turn(context, done=result["status"] == "done")
-                for field in ("question_id", "answer_id"):
+                for field in ("question_id", "answer_id", "model", "capabilities", "env"):
                     if context.get(field):
                         result[field] = context[field]
                 if result["status"] == "done" and result.get("answer_id"):
@@ -593,13 +639,32 @@ def _turn(operation, cid="", restore=False, resume=False, job=None, task_id=""):
                             db.open_conversation(previous)
                     except CDPError:
                         pass
-    except CancelledError:
-        raise
     except Exception as exc:
+        # Cancelling an RPC does not prove that the desktop stopped or even sent it.
+        cancelled = isinstance(exc, CancelledError)
+        stopped = cancelled and (getattr(db, "last_stop", None) or {}).get("stopped")
+        if not resume or stopped:
+            context = getattr(db, "turn_context", None) or (job.context if job else {})
+            if stopped:
+                status = "cancelled"
+            elif context.get("confirmed"):
+                status = "running"
+            elif getattr(db, "_enter_attempted", False):
+                status = "send_unknown"
+            else:
+                status = "cancelled" if cancelled else "failed"
+            if job:
+                failure = dict(ok=False, status=status, error=str(exc))
+                if cancelled and status == "running":
+                    failure = dict(ok=True, status=status, hint="等待已取消，未确认客户端停止，可续等")
+                recorded = job.update(context, failure)
+                if not cancelled:
+                    return recorded
+            elif context:
+                save_turn(context, done=status in jobs.FINAL)
+        if cancelled:
+            raise
         error = _pending(exc, cid)
-        if job and not resume:
-            error["status"] = "send_unknown" if job.context.get("started_at") else "failed"
-            return job.update(job.context, error)
         if job:
             error.update(task_id=job.id)
         return error
@@ -609,22 +674,25 @@ def tool_doubao_ask(question: str, timeout: int = 300,
                     conversation_id: str = "", cancel=None,
                     mode: str = "work", model: str = "", files=None,
                     env: str = "", permission: str = "", project: str = "",
-                    restore: bool = False, background=False, request_id="") -> dict:
+                    restore: bool = False, background=False, request_id="", **options) -> dict:
     if not question.strip():
         return {"ok": False, "error": "请填写问题"}
     job = None
     if background or request_id:
         parameters = dict(question=question, conversation_id=conversation_id, mode=mode,
-                          model=model, files=files, env=env, permission=permission, project=project)
+                          model=model, files=files, env=env, permission=permission, project=project, **options)
         job, fresh = jobs.reserve(parameters, request_id)
         if not fresh:
             return job.view()
     if conversation_id:
         pending = jobs.active(conversation_id)
-        if pending:
-            error = dict(ok=False, status="failed", error="这个会话已有待收取的任务",
-                         pending_task_id=pending.id)
-            return job.update({},error) if job else error
+        saved = load_turn(conversation_id)
+        if pending or saved.get("managed_send") or (saved.get("question_hash") and not saved.get("observed_only")):
+            error = dict(ok=False, status="failed", conversation_id=conversation_id,
+                         error="这个会话已有待收取的任务，请先用 doubao_wait 或 doubao_choose 处理")
+            if pending:
+                error["pending_task_id"] = pending.id
+            return job.update({}, error) if job else error
 
     def ask(db, cid):
         _progress({"phase": "正在发送"})
@@ -632,7 +700,7 @@ def tool_doubao_ask(question: str, timeout: int = 300,
                         cancel_check=cancel, mode=None if cid else mode,
                         model=model or None, files=files or None, env=env or None,
                         permission=permission or None, project=project or None,
-                        on_progress=_progress)
+                        on_progress=_progress, **options)
         arts = getattr(db, "last_artifacts", None) or []
         env_now = getattr(db, "last_env", None)
         env_text = env_now.get("env") if isinstance(env_now, dict) else env_now
@@ -832,13 +900,39 @@ def _message_output(args, cancel, save=False):
         return dict(data, ok=data["rich_status"]=="ok", conversation_id=cid, answer_id=aid)
 
 
-def tool_doubao_task(task_id, action="get", timeout=8, cancel=None):
+def _recover_job(job, cid, timeout, cancel):
+    """Match an uncertain receipt to an explicit conversation. Never send again."""
+    if not cid or (job.cid and job.cid != cid):
+        raise ValueError("恢复需要明确指定原任务会话，且不能与已知 ID 冲突")
+    if job.result["status"] not in ("dispatching", "send_unknown") or not job.context.get("question_hash"):
+        return dict(job.view(), hint="没有待核对的发送记录")
+    pending = jobs.active(cid)
+    if (pending and pending.id != job.id) or load_turn(cid).get("managed_send"):
+        raise ValueError("这个会话已有其他待收取的任务")
+    with client() as db:
+        db.open_conversation(cid)
+        db._checked_conversation(cid)
+        if cancel and cancel():
+            raise CancelledError("已取消核对")
+        context = dict(job.context)
+        visible, _ = turn.observe(context, db._nodes())
+        db._checked_conversation(cid)
+        if not (visible and context.get("confirmed") and context.get("question_id")):
+            return dict(job.view(), ok=False, hint="原始提问、消息 ID 或会话不匹配，没有补发")
+        context["conversation_id"] = cid
+        job.update(context, dict(ok=True, status="running", question_id=context["question_id"]))
+    return tool_doubao_wait(timeout=timeout, task_id=job.id, cancel=cancel)
+
+
+def tool_doubao_task(task_id, action="get", timeout=8, cancel=None, conversation_id=""):
     """Cached reads never touch the UI. A refresh observes one verified turn."""
     if action == "forget":
         return jobs.forget(task_id)
     job = jobs.get(task_id)
     if action == "get" or job.result["status"] in jobs.FINAL:
         return job.view()
+    if action == "recover":
+        return _recover_job(job, conversation_id, timeout, cancel)
     if not job.cid or not job.context.get("confirmed"):
         return dict(job.view(), hint="尚未确认发送，先检查会话记录，不要重复派发")
     if action == "refresh":
@@ -870,8 +964,8 @@ def _batch(args, cancel):
         if cancel and cancel():
             raise CancelledError("批量派发已取消，已发出的任务可在 doubao_tasks 中查看")
         params = dict(task, background=True)
-        if args.get("request_id"):
-            params.setdefault("request_id", "%s/%d" % (args["request_id"], i))
+        if args.get("request_id") and not params.get("request_id"):
+            params["request_id"] = "%s/%d" % (args["request_id"], i)
         try:
             r = _invoke("doubao_ask", params, cancel)
         except CancelledError:
@@ -879,11 +973,70 @@ def _batch(args, cancel):
         except Exception as e:
             r = dict(ok=False, status="error", error=str(e))
         out.append(r)
-        if r.get("status") in ("blocked", "send_unknown"):
+        if r.get("status") in ("blocked", "awaiting_choice", "send_unknown"):
             break
     ok = len(out) == len(items) and all(r.get("ok") for r in out)
-    return dict(ok=ok, status="submitted" if ok else "partial",
-                results=out, remaining=len(items) - len(out))
+    state = "submitted" if ok else "partial"
+    if out[-1].get("status") in ("blocked", "awaiting_choice"):
+        state = out[-1]["status"]
+    return dict(ok=ok, status=state, results=out, remaining=len(items) - len(out))
+
+
+def _compare(args, cancel):
+    models = args.get("models")
+    if not isinstance(models, list) or len(models) < 2 or any(
+            not isinstance(m, str) or not m.strip() for m in models):
+        raise ValueError("请提供至少两个不同的模型名称")
+    models = [m.strip() for m in models]
+    if len(set(models)) != len(models):
+        raise ValueError("模型列表中有重复名称")
+    shared = {k: args[k] for k in _compare_props if k != "request_id" and k in args}
+    batch = _batch({"tasks": [dict(shared, model=m) for m in models],
+                    "request_id": args.get("request_id")}, cancel)
+    for i, result in enumerate(batch["results"]):
+        result["requested_model"] = models[i]
+        result.setdefault("model", models[i])
+    batch["task_ids"] = [r["task_id"] for r in batch["results"] if r.get("task_id")]
+    return batch
+
+
+def _collect(args, cancel):
+    ids = args.get("task_ids")
+    if not isinstance(ids, list) or not ids or not all(isinstance(t, str) and t for t in ids):
+        raise ValueError("请提供任务号列表")
+    action = "refresh" if args.get("refresh", True) else "get"
+    results = []
+    for task_id in ids:
+        if cancel and cancel():
+            raise CancelledError("收取已取消，仍可用原任务号查询")
+        try:
+            result = _invoke("doubao_task", dict(task_id=task_id, action=action,
+                                                timeout=args.get("timeout", 8)), cancel)
+        except CancelledError:
+            raise
+        except Exception as e:
+            result = dict(ok=False, status="error", task_id=task_id, error=str(e))
+        results.append(result)
+        if action == "refresh" and result.get("status") in {"blocked", "awaiting_choice"}:
+            break
+    done = sum(r.get("status") == "done" for r in results)
+    ok = len(results) == len(ids) and all(r.get("ok") for r in results)
+    state = "done" if done == len(ids) else "running" if ok else "partial"
+    if results[-1].get("status") in {"blocked", "awaiting_choice"}:
+        state = results[-1]["status"]
+    return dict(ok=ok, status=state, done=done, results=results, remaining=len(ids) - len(results))
+
+
+def _history_tool(args, cancel, export=False):
+    with client() as db:
+        if export:
+            return history_search.export_history(db, cancel=cancel, **args)
+        return history_search.search(db, cancel=cancel, **args)
+
+
+def _capabilities(args, cancel):
+    with client() as db:
+        return dict(ok=True, **capabilities.list_capabilities(db, cancel_check=cancel))
 
 
 def _hint() -> str:
@@ -900,7 +1053,8 @@ DISPATCH = {
         a.get("conversation_id", ""), c, a.get("mode", "work"),
         a.get("model", ""), a.get("files") or [],
         a.get("env", ""), a.get("permission", ""), a.get("project", ""),
-        bool(a.get("restore", False)), a.get("background", False), a.get("request_id", "")),
+        bool(a.get("restore", False)), a.get("background", False), a.get("request_id", ""),
+        **{k: a[k] for k in _ABILITY if k in a}),
     "doubao_ask_file": lambda a, c=None: tool_doubao_ask_file(
         a.get("question", ""), a.get("path", ""), int(a.get("timeout", 600)),
         a.get("conversation_id", ""), c, a.get("background", False), a.get("request_id", "")),
@@ -932,12 +1086,18 @@ DISPATCH = {
     "doubao_launch": lambda a, c=None: tool_doubao_launch(port_number(a.get("port")), a.get("isolated", False), c),
     "doubao_tasks": lambda a, c=None: jobs.listing(a.get("limit",30),a.get("status","")),
     "doubao_task": lambda a, c=None: tool_doubao_task(a.get("task_id",""),a.get("action","get"),
-                                                    int(a.get("timeout",8)), c),
+                                                    int(a.get("timeout",8)), c, a.get("conversation_id","")),
     "doubao_batch": _batch,
+    "doubao_compare": _compare,
+    "doubao_collect": _collect,
+    "doubao_capabilities": _capabilities,
+    "doubao_search": _history_tool,
+    "doubao_export": lambda a, c=None: _history_tool(a, c, export=True),
+    "doubao_usage": lambda a, c=None: usage.report(**a),
 }
 
 
-CDP_TOOLS = set(DISPATCH) - {"doubao_tasks", "doubao_batch"}
+CDP_TOOLS = set(DISPATCH) - {"doubao_tasks", "doubao_batch", "doubao_collect", "doubao_compare", "doubao_usage"}
 _INFLIGHT = set()
 # ─────────────────────────── MCP stdio 协议 ───────────────────────────
 
@@ -1046,6 +1206,12 @@ def _invoke(name, args, cancel=None):
     fn = DISPATCH[name]
     if name not in CDP_TOOLS or (name == "doubao_task" and args.get("action","get") == "get"):
         return fn(args, cancel)
+    # A terminal job needs neither a live desktop nor an isolated-instance probe.
+    if name in ("doubao_task", "doubao_wait") and args.get("task_id") and args.get("action") != "forget":
+        job = jobs.get(args["task_id"])
+        if job.result["status"] in jobs.FINAL and (not args.get("conversation_id")
+                                                   or args["conversation_id"] == job.cid):
+            return job.view()
     port = port_number(args.get("port") if name == "doubao_launch" else None)
     with window_lock(port, cancel):
         if os.getenv("DOUBAO_ISOLATED") == "1":
@@ -1059,10 +1225,22 @@ def _invoke(name, args, cancel=None):
 
 def _handle_tool_call(mid, params):
     """Run in a worker. All GUI operations use the same OS lock as the CLI."""
+    try:
+        record = _run_tool_call(mid, params)
+    finally:
+        _clear_cancelled(mid)
+        _set_progress(None)
+    # Once the reply is written a client can reuse the ID, even during slow I/O.
+    if record:
+        usage.record(*record)
+
+
+def _run_tool_call(mid, params):
     name = params.get("name")
     args = params.get("arguments", {})
     modern = _modern(params)
     cancel = lambda: _is_cancelled(mid)
+    started = time.monotonic()
     try:
         if not isinstance(name, str) or not isinstance(args, dict):
             _reply(mid, error={"code": -32602, "message": "工具名或参数格式不正确"})
@@ -1083,17 +1261,16 @@ def _handle_tool_call(mid, params):
             out = {"ok": False, "error": "工具没有返回结果"}
     except CancelledError as e:
         _reply(mid, error={"code": -32800, "message": str(e)})
-        return
+        return name, "cancelled", time.monotonic() - started
     except Exception as e:
         out = {"ok": False, "error": f"{type(e).__name__}: {e}"}
-    finally:
-        _clear_cancelled(mid)
-        _set_progress(None)
     result = {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}],
               "isError": not out.get("ok", True)}
     if modern:
         result.update(_modern_result(structuredContent=out))
     _reply(mid, result)
+    return (name, out.get("status", "done") if out.get("ok", True) else "failed",
+            time.monotonic() - started, args.get("model", "") if name == "doubao_ask" else "")
 
 
 MCP_PREFIX = "io.modelcontextprotocol/"
@@ -1109,7 +1286,16 @@ def _modern_result(**items):
     return dict(resultType="complete", _meta={MCP_PREFIX + "serverInfo": INFO}, **items)
 
 
-def _dispatch_request(req, pool):
+def _cached_call(params):
+    name = params.get("name")
+    args = params.get("arguments", {})
+    return isinstance(args, dict) and (
+        name in ("doubao_tasks", "doubao_usage")
+        or (name == "doubao_task" and args.get("action", "get") == "get")
+        or (name == "doubao_collect" and args.get("refresh") is False))
+
+
+def _dispatch_request(req, pool, cache_pool=None):
     method, mid, params = req.get("method"), req.get("id"), req.get("params", {})
     if mid is None:
         if method == "notifications/cancelled" and isinstance(params, dict):
@@ -1119,6 +1305,12 @@ def _dispatch_request(req, pool):
         return
     if type(mid) not in (int, str) or not isinstance(method, str) or req.get("jsonrpc") != "2.0":
         _reply(None, error={"code": -32600, "message": "Invalid request"})
+        return
+    with _CANCEL_LOCK:
+        duplicate = mid in _INFLIGHT
+    if duplicate:
+        # Never send a second reply carrying the original request's ID.
+        _reply(None, error={"code": -32600, "message": "Duplicate request ID"})
         return
     if not isinstance(params, dict) or not isinstance(params.get("_meta", {}), dict):
         _reply(mid, error={"code": -32602, "message": "Invalid params"})
@@ -1144,11 +1336,9 @@ def _dispatch_request(req, pool):
         _reply(mid, _modern_result(tools=TOOLS) if modern else {"tools": TOOLS})
     elif method == "tools/call":
         with _CANCEL_LOCK:
-            if mid in _INFLIGHT:
-                _reply(mid, error={"code": -32600, "message": "Duplicate request ID"})
-                return
             _INFLIGHT.add(mid)
-        pool.submit(_handle_tool_call, mid, params)
+        executor = cache_pool if cache_pool and _cached_call(params) else pool
+        executor.submit(_handle_tool_call, mid, params)
     elif method == "ping" and not modern:
         _reply(mid, {})
     else:
@@ -1157,7 +1347,9 @@ def _dispatch_request(req, pool):
 
 def serve():
     _log(f"MCP stdio {SERVER_VERSION}, modern {MODERN}, legacy <= {LATEST_PROTOCOL}")
-    with ThreadPoolExecutor(max_workers=8, thread_name_prefix="rpc") as pool:
+    # Waiting for the single CDP window must not starve local task/status reads.
+    with ThreadPoolExecutor(max_workers=8, thread_name_prefix="rpc") as pool, \
+            ThreadPoolExecutor(max_workers=2, thread_name_prefix="cache") as cache_pool:
         for line in sys.stdin:
             if not line.strip():
                 continue
@@ -1169,7 +1361,7 @@ def serve():
             if not isinstance(req, dict):
                 _reply(None, error={"code": -32600, "message": "Invalid request"})
                 continue
-            _dispatch_request(req, pool)
+            _dispatch_request(req, pool, cache_pool)
 
 
 def cli():

@@ -145,6 +145,21 @@ class Turns(unittest.TestCase):
         self.assertTrue(db.ask_until("继续", check, timeout=10)["ok"])
         check.assert_called_once_with("新答")
 
+    def test_generated_skill_prefix_needs_verified_selection(self):
+        nodes = [user("q", "生成图片：蓝色风车"), assistant("a", "已生成")]
+        context = dict(question_hash=cc.turn.fingerprint("蓝色风车"))
+        self.assertEqual(cc.turn.observe(context, nodes), (False, ""))
+        context["capabilities"] = {"skill": "图片生成"}
+        self.assertEqual(cc.turn.observe(context, nodes), (True, "已生成"))
+        self.assertEqual(cc.turn.observe(context, nodes), (True, "已生成"))
+        self.assertEqual(context["question_id"], "q")
+
+    def test_video_settings_are_not_free_form_suffixes(self):
+        ctx = dict(question_hash=cc.turn.fingerprint("滚动的小球"), capabilities={"skill":"视频生成"})
+        for suffix in ("，加文字", "，4s，720p 多出的指令", "，4s"):
+            self.assertFalse(cc.turn.observe(ctx, [user("q", "生成视频：滚动的小球" + suffix)])[0])
+        self.assertTrue(cc.turn.observe(ctx, [user("q", "生成视频：滚动的小球，4s，720p")])[0])
+
     def test_user_question_is_not_an_answer(self):
         db = self.db
         db.rows.append(user("q2", "新的问题"))
@@ -157,6 +172,25 @@ class Turns(unittest.TestCase):
         db = self.db
         db.rows = [dict(t=t) for t in ("旧问", "旧答", "新问")]
         self.assertEqual(db.wait_for_answer(timeout=8)["status"], "running")
+
+    def test_media_queue_is_not_a_finished_answer(self):
+        db = self.db
+        db.rows[-1].update(media_pending=True)
+        result = db.wait_for_answer("convA", timeout=8)
+        self.assertEqual(result["status"], "running")
+        self.assertTrue(result["progress"]["media_pending"])
+        db.rows.append(assistant("final", "原图已就绪"))
+        result = db.wait_for_answer("convA", timeout=8)
+        self.assertEqual(result["answer"], "原图已就绪")
+
+    def test_cloud_waits_for_unlock_after_full_payload(self):
+        db = self.db
+        db.on_send = lambda: db.rows.extend([user("q2"), assistant("a2", "payload")])
+        db.task_state = lambda: dict(break_visible=self.clock.time() < 1004)
+        result = db.ask_until("继续", lambda text: text == "payload", timeout=15)
+        self.assertTrue(result["ok"])
+        self.assertGreaterEqual(result["seconds"], 4)
+        self.assertEqual(db.sent, ["继续"])
 
     def test_saved_question_cannot_be_replaced(self):
         db = self.db
@@ -313,10 +347,10 @@ class Turns(unittest.TestCase):
         db._focus_input = Mock(return_value="ok")
         db._clear_input = Mock()
         def evaluate(expr, **kwargs):
-            if "contains(document.activeElement)" in expr:
-                return draft
             if "chat_input_send_button" in expr:
-                return "absent"
+                self.assertIn("contains(document.activeElement)", expr)
+                self.assertIn("location.pathname", expr)
+                return "absent" if draft == "继续" else "draft_changed"
             if "InputEvent" in expr:
                 return "ok:2"
             return True
@@ -387,6 +421,133 @@ class Turns(unittest.TestCase):
         result = db.wait_for_answer(timeout=8)
         self.assertEqual(result["status"], "running")
         self.assertEqual(result["answer"], "")
+
+    def test_new_page_cannot_silently_become_an_existing_chat(self):
+        db = self.db
+        db.ev = lambda expr, **kw: "" if "current-workbench-chip" in expr else True
+        db.ensure_new_page = lambda mode: setattr(db, "page", "other")
+        with self.assertRaisesRegex(cc.CDPError, "切换"):
+            db.ask("继续", mode="work")
+        self.assertFalse(db.sent)
+
+    def test_no_input_when_login_prompt_is_visible(self):
+        db = self._mock_composer()
+        db.ev = lambda expr, **kw: "login_required" if "扫码登录" in expr else True
+        with self.assertRaisesRegex(cc.CDPError, "登录"):
+            db.ask("继续", conversation_id="convA")
+        db._call.assert_not_called()
+
+    def test_failed_in_page_checks_do_not_fall_back_to_enter(self):
+        for reason in ("conversation_changed", "login_required", "attachments_changed",
+                       "settings_changed", "disabled"):
+            db = self._mock_composer()
+            before = db.ev
+            def evaluate(expr, **kwargs):
+                if "button.click()" in expr:
+                    self.assertIn("location.pathname", expr)
+                    self.assertIn("contains(document.activeElement)", expr)
+                    self.assertIn("attachment_file_item", expr)
+                    self.assertIn("扫码登录", expr)
+                    return reason
+                return before(expr, **kwargs)
+            db.ev = evaluate
+            with self.assertRaises(cc.CDPError) as exc:
+                db.ask("继续", conversation_id="convA")
+            self.assertNotIsInstance(exc.exception, cc.SendUnknown)
+            self.assertFalse(db._enter_attempted)
+            db._call.assert_called_once_with("Input.insertText", {"text": "继续"})
+
+    def test_existing_conversation_requires_explicit_environment_match(self):
+        db = self.db
+        for active in ("", "云电脑", "其他设备"):
+            db.current_env = Mock(return_value=active)
+            with self.assertRaisesRegex(cc.CDPError, "执行环境"):
+                db.ask("继续", conversation_id="convA", env="local")
+            self.assertFalse(db.sent)
+        db.current_env = Mock(return_value="本地电脑")
+        db.on_send = lambda: db.rows.extend([user("q2"), assistant("a2")])
+        self.assertEqual(db.ask("继续", conversation_id="convA", env="local"), "回复")
+        self.assertEqual(db.last_env["env"], "本地电脑")
+
+    def test_choices_use_unique_titles_and_bind_to_original_question(self):
+        db = self.db
+        db.panel = dict(question="样式", choices=[
+            dict(index=1, title="不发送"), dict(index=2, title="发送"),
+            dict(index=3, title="发送完整内容")])
+        self.assertEqual(db._match_choice(db.panel, "发送")["index"], 2)
+        with self.assertRaisesRegex(cc.CDPError, "多个"):
+            db.pick_choice("发")
+        with self.assertRaisesRegex(cc.CDPError, "序号"):
+            db.pick_choice("4")
+        db.turn_context.update(question_id="q1", confirmed=True)
+        db.rows.append(user("q2", "其他任务"))
+        with self.assertRaisesRegex(cc.CDPError, "不属于原任务"):
+            db.pick_choice("2", expected_panel=db.panel)
+        db._click_label.assert_not_called()
+
+    def test_cancel_only_stops_verified_active_generation(self):
+        db = self.db
+        db.turn_context.update(question_id="q1", confirmed=True)
+        for running in (False, True):
+            db.state = dict(working=running, break_visible=running)
+            with self.assertRaises(cc.CancelledError):
+                db.wait_for_answer("convA", cancel_check=Mock(side_effect=[False, True]))
+            self.assertEqual(db.stop_generation.call_count, int(running))
+        db._composer_right_button = Mock(return_value=dict(kind="pos", x=1, y=2))
+        db._click_at = Mock()
+        self.assertFalse(cc.DoubaoCDP.stop_generation(db)["stopped"])
+        db._click_at.assert_not_called()
+
+    def test_upload_bubbles_match_the_exact_multiset_of_file_names(self):
+        paths = ["a/样例 文本.txt", "b/样例 文本.txt"]
+        for names, expected in [(["样例 文本.txt", "样例 文本.txt"], True),
+                                (["样例 文本.txt"], False),
+                                (["样例 文本.txt", "样例文本.txt"], False),
+                                (["", ""], False), ([], False)]:
+            db = Page()
+            db.attach_files = Mock(return_value={"attached": paths, "count": len(paths)})
+            first = dict(user("files", ""), attachment_count=len(names), attachment_names=names)
+            db.on_send = lambda: db.rows.extend([first, user("q1"), assistant("a1")])
+            if expected:
+                self.assertEqual(db.ask("继续", files=paths, timeout=8), "回复")
+                self.assertEqual(db.turn_context["question_id"], "q1")
+                self.assertNotIn("样例", json.dumps(db.turn_context, ensure_ascii=False))
+            else:
+                with self.assertRaises(cc.SendUnknown):
+                    db.ask("继续", files=paths, timeout=8)
+            self.assertEqual(db.sent, ["继续"])
+
+    def test_empty_user_placeholder_is_never_ignored_without_uploads(self):
+        db = self.db
+        db.on_send = lambda: db.rows.extend([user("empty", ""), user("q2"), assistant("a2")])
+        with self.assertRaises(cc.SendUnknown):
+            db.ask("继续", timeout=5)
+
+    def test_model_selection_prefers_exact_name_and_rejects_ambiguity(self):
+        db = self.db
+        db.current_model = Mock(return_value="Kimi K3.1 Pro 高速 最高")
+        db._open_model_menu = Mock(return_value=["Kimi K3.1 Pro 高速", "Kimi K3.1 Pro", "豆包 2.1 Lite"])
+        db._close_model_menu = Mock()
+        db._click_rect = Mock(return_value=True)
+        with self.assertRaisesRegex(cc.CDPError, "不唯一"):
+            db.select_model("Kimi")
+        db._click_rect.assert_not_called()
+        db.current_model = Mock(side_effect=["Kimi K3.1 Pro 高速 最高", "Kimi K3.1 Pro 极高"])
+        picked = db.select_model("Kimi K3.1 Pro")
+        self.assertEqual(picked["model"], "Kimi K3.1 Pro")
+        self.assertTrue(picked["changed"])
+        db.current_model = Mock(side_effect=["Kimi K3.1 Pro 极高", "豆包 2.1 Lite 高"])
+        self.assertEqual(db.select_model("豆包")["model"], "豆包 2.1 Lite")
+        db.current_model = Mock(side_effect=["其他", "Kimi K3.1 Pro 高速"])
+        with self.assertRaisesRegex(cc.CDPError, "没生效"):
+            db.select_model("Kimi K3.1 Pro")
+
+    def test_turn_records_actual_model(self):
+        db = self.db
+        db.select_model = Mock(return_value={"model": "豆包 2.1 Lite", "changed": True})
+        db.on_send = lambda: db.rows.extend([user("q2"), assistant("a2")])
+        db.ask("继续", model="豆包", timeout=10)
+        self.assertEqual(db.turn_context["model"], "豆包 2.1 Lite")
 
     def test_lost_reply_never_replays_a_mutation(self):
         for name, params in (("Runtime.evaluate", {"expression": "el.click()"}),

@@ -10,6 +10,9 @@ EXPECTED_TOOLS = {
     "doubao_ask", "doubao_ask_file", "doubao_cloud_get", "doubao_conversations",
     "doubao_conversation", "doubao_messages", "doubao_library", "doubao_models",
     "doubao_choose", "doubao_wait", "doubao_status", "doubao_launch",
+    "doubao_tasks", "doubao_task", "doubao_batch", "doubao_compare", "doubao_collect",
+    "doubao_sources", "doubao_media", "doubao_cloud_cache_clear", "doubao_search",
+    "doubao_export", "doubao_usage", "doubao_capabilities",
 }
 REQ_PROTO = "2024-11-05"
 

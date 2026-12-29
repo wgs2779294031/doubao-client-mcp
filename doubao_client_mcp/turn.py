@@ -8,6 +8,11 @@ def fingerprint(text):
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
+def attachment_hashes(names):
+    """Keep duplicates and significant whitespace, never store plaintext file names."""
+    return sorted(hashlib.sha256(name.encode("utf-8")).hexdigest() for name in names)
+
+
 def message_id(node):
     return str(node.get("id") or node.get("message_id") or "")
 
@@ -45,6 +50,27 @@ def _bind(context, node):
     context["confirmed"] = True
 
 
+def _matches_question(context, node):
+    text = node.get("t") or ""
+    expected = context.get("question_hash")
+    if fingerprint(text) == expected:
+        return True
+    # These exact UI labels are added by the selected skill to the sent bubble.
+    # A normal chat must never use prefix or substring matching.
+    skill = (context.get("capabilities") or {}).get("skill")
+    prefix = {"图片生成": "生成图片：", "视频生成": "生成视频："}.get(skill)
+    if not prefix or not text.startswith(prefix):
+        return False
+    body = text[len(prefix):]
+    if fingerprint(body) == expected:
+        return True
+    if skill == "视频生成":
+        # The selected video tool appends a duration and resolution, e.g. ，4s，720p.
+        clean = re.sub(r"，\d{1,3}s，\d{3,4}p\Z", "", body)
+        return clean != body and fingerprint(clean) == expected
+    return False
+
+
 def _after_question(context, nodes):
     qid = context.get("question_id")
     digest = context.get("question_hash")
@@ -60,8 +86,27 @@ def _after_question(context, nodes):
         fresh = appended(context, nodes)
         if not fresh:
             return None
+        # A file upload may render as one or more user messages before the
+        # question itself. Unidentified empty placeholders are never skipped.
+        if fresh[0].get("role") == "user" and not (fresh[0].get("t") or "").strip():
+            expected = context.get("attachment_hashes")
+            names = []
+            for i, row in enumerate(fresh):
+                if row.get("role") != "user" or (row.get("t") or "").strip():
+                    break
+                files = row.get("attachment_names") or []
+                if (not expected or not files or not all(files)
+                        or row.get("attachment_count") != len(files)
+                        or (message_id(row) and message_id(row) in context.get("prior_ids", []))):
+                    return None
+                names.extend(files)
+            else:
+                return None
+            if attachment_hashes(names) != expected:
+                return None
+            fresh = fresh[i:]
         n = fresh[0]
-        if (n.get("role") != "user" or fingerprint(n.get("t")) != digest
+        if (n.get("role") != "user" or not _matches_question(context, n)
                 or (message_id(n) and message_id(n) in context.get("prior_ids", []))):
             return None
         _bind(context, n)
