@@ -99,7 +99,8 @@ def _sq(path: str) -> str:
     return "'" + str(path).replace("'", "'\\''") + "'"
 
 
-LIST_END = "__DOUBAO_LIST_COMPLETE__"
+# 双下划线包围的标识会被 Markdown 当成加粗，读取 innerText 时两端消失。
+LIST_END = "DOUBAO_LIST_COMPLETE_V1"
 
 
 def list_prompt(dirpath: str) -> str:

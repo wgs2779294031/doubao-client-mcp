@@ -14,7 +14,9 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from doubao_client_mcp.artifacts import collect_local
-from doubao_client_mcp.cloud_fetch import CloudFetchError, LIST_END, local_save_path, save_unique
+from doubao_client_mcp.cloud_fetch import (
+    CloudFetchError, LIST_END, list_prompt, local_save_path, save_unique,
+)
 from doubao_client_mcp.cloud_transfer import transfer
 
 
@@ -60,6 +62,9 @@ class TransferTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent)
         self.addCleanup(tmp.cleanup)
         self.dest = Path(tmp.name)
+        state = patch.dict(os.environ, DOUBAO_MCP_STATE_DIR=str(self.dest / "state"))
+        state.start()
+        self.addCleanup(state.stop)
         self.db = Fake(self.dest)
 
     def test_versions(self):
@@ -92,6 +97,8 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(Path(local_save_path("A", "/x/NUL.md", self.dest)).name, "_NUL.md")
 
     def test_listing(self):
+        self.assertIn("&& echo " + LIST_END, list_prompt("/tmp/test"))
+        self.assertTrue(LIST_END[0].isalnum() and LIST_END[-1].isalnum())
         self.db.ask_until = lambda *a, **k: dict(ok=False, reason="timeout", text="")
         with self.assertRaises(CloudFetchError) as exc:
             transfer(self.db, "A")

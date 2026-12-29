@@ -37,7 +37,7 @@ from .cdp_client import (DoubaoCDP, CDPError, CancelledError, StillRunning,
 from . import __version__ as SERVER_VERSION
 from .cloud_fetch import CloudFetchError
 from .cloud_transfer import transfer
-from . import jobs, turn, instances
+from . import jobs, turn, instances, rich, cloud_cache
 from .runtime import load_turn, save_turn, window_lock, port_number
 
 # Only legacy versions use initialize. Modern requests negotiate per request.
@@ -452,6 +452,23 @@ _register("doubao_batch", "串行操作同一窗口，分别派发多个后台�
            "request_id": _REQUEST}, ["tasks"])
 
 
+_SCHEMAS["doubao_cloud_get"].update(
+    paths={"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 8,
+           "description": "按顺序取回的文件路径，与 path 二选一"},
+    cache={"type": "boolean", "default": True, "description": "缓存分段以便中断后续传。设为 false 可禁用。"})
+_register("doubao_cloud_cache_clear", "清除本机已缓存的云文件分块，不删已下载的文件。",
+          {"conversation_id": _CID, "older_than_days": {"type": "number", "default": 0, "minimum": 0}})
+_REPLY = {"task_id": _TID, "conversation_id": _CID,
+          "answer_id": {"type": "string", "description": "助手消息 ID，来自 ask、wait 或 messages"}}
+_register("doubao_sources", "读取指定助手消息里可见的引用卡片和正文链接，二者分别标记。"
+          "传 task_id，或同时传 conversation_id 与 answer_id。", dict(_REPLY))
+_register("doubao_media", "将该条助手消息中可取回的图片或视频保存到本机，重名保留旧文件。"
+          "传 task_id，或同时传 conversation_id 与 answer_id。", dict(
+          _REPLY, dest={"type": "string", "description": "保存目录，默认 ~/Doubao/media/会话ID"},
+          index={"type": "integer", "minimum": 0, "default": 0, "description": "序号从 1 开始，0 表示全部"},
+          max_bytes={"type": "integer", "minimum": 1, "default": rich.DEFAULT_MEDIA_BYTES}))
+
+
 def client():
     port = port_number()
     return DoubaoCDP() if port == DEFAULT_CDP_PORT else DoubaoCDP(port=port)
@@ -563,6 +580,9 @@ def _turn(operation, cid="", restore=False, resume=False, job=None, task_id=""):
                 for field in ("question_id", "answer_id"):
                     if context.get(field):
                         result[field] = context[field]
+                if result["status"] == "done" and result.get("answer_id"):
+                    result.update(rich.collect_rich(db, cid, result["answer_id"]))
+                    result["retrieved_at"] = int(time.time())
                 return job.update(context, result) if job else result
             finally:
                 if previous:
@@ -736,7 +756,7 @@ def tool_doubao_cloud_get(conversation_id: str = "", path: str = "",
     try:
         with client() as db:
             result = transfer(db, conversation_id, path, dest, timeout, max_bytes,
-                              cancel, lambda msg: _progress({"phase": msg}), **options)
+                              cancel, lambda msg: _progress({"phase": msg}), pending=_pending, **options)
             if result.get("status") == "running":
                 result["ok"] = True
             return result
@@ -787,6 +807,26 @@ def tool_doubao_status() -> dict:
 
 def tool_doubao_launch(port=None, isolated=False, cancel=None):
     return instances.launch(port, isolated=isolated, cancel=cancel)
+
+
+def _message_output(args, cancel, save=False):
+    cid, aid = args.get("conversation_id"), args.get("answer_id")
+    if args.get("task_id"):
+        job = jobs.get(args["task_id"])
+        if job.result["status"] != "done":
+            return dict(ok=False, error="请先续等并收取任务结果")
+        if (cid and cid != job.cid) or (aid and aid != job.context.get("answer_id")):
+            return dict(ok=False, error="会话或消息 ID 与任务不匹配")
+        cid, aid = job.cid, job.context.get("answer_id")
+    if not cid or not aid:
+        return dict(ok=False, error="缺少会话或助手消息 ID")
+    with client() as db:
+        db.open_conversation(cid)
+        if save:
+            return rich.save_media(db, cid, aid, args.get("dest",""), args.get("index",0),
+                                   args.get("max_bytes",rich.DEFAULT_MEDIA_BYTES),cancel)
+        data = rich.collect_rich(db,cid,aid)
+        return dict(data, ok=data["rich_status"]=="ok", conversation_id=cid, answer_id=aid)
 
 
 def tool_doubao_task(task_id, action="get", timeout=8, cancel=None):
@@ -864,7 +904,12 @@ DISPATCH = {
     "doubao_cloud_get": lambda a, c=None: tool_doubao_cloud_get(
         a.get("conversation_id", ""), a.get("path", ""), a.get("dest", ""),
         int(a.get("timeout", 240)),
-        int(a["max_bytes"]) if a.get("max_bytes") is not None else None, c),
+        int(a["max_bytes"]) if a.get("max_bytes") is not None else None, c,
+        paths=a.get("paths"), cache=a.get("cache", True)),
+    "doubao_cloud_cache_clear": lambda a,c=None: dict(ok=True, cleared_chunks=cloud_cache.clear_cache(
+        conversation_id=a.get("conversation_id",""), older_than_days=a.get("older_than_days",0))),
+    "doubao_sources": lambda a,c=None: _message_output(a,c),
+    "doubao_media": lambda a,c=None: _message_output(a,c,save=True),
     "doubao_conversations": lambda a, c=None: tool_doubao_conversations(
         int(a.get("limit", 20)), a.get("keyword", "")),
     "doubao_conversation": lambda a, c=None: tool_doubao_conversation(),
