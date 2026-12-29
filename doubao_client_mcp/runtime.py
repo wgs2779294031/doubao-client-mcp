@@ -7,23 +7,25 @@ from pathlib import Path
 import sqlite3
 import time
 
-from .cdp_client import CancelledError, DEFAULT_CDP_PORT
+from .cdp_client import CancelledError
+from .config import background_desktop, port_number, requires_verification
 
 
-def port_number(value=None):
-    if value is None:
-        value = os.environ.get("DOUBAO_CDP_PORT", DEFAULT_CDP_PORT)
-    port = int(value)
-    if not 1 <= port <= 65535:
-        raise ValueError("端口必须在 1 到 65535 之间")
-    return port
-
-
-def state_dir():
+def config_root():
     custom = os.getenv("DOUBAO_MCP_STATE_DIR")
     base = Path(os.getenv("LOCALAPPDATA") or Path.home() / ".local" / "state")
     path = Path(custom).expanduser().resolve() if custom else base / "doubao-client-mcp"
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return path
+
+
+def state_dir():
+    # Do not reuse foreground jobs, ids, or cached files in an isolated mode.
+    root = config_root()
+    if not requires_verification():
+        return root
+    path = root / ("background" if background_desktop() else "isolated")
+    path.mkdir(exist_ok=True, mode=0o700)
     return path
 
 

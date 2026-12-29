@@ -25,9 +25,9 @@ import os
 import re
 import tempfile
 import time
-import subprocess
-
-import requests
+import socket
+from http.client import HTTPConnection, HTTPException
+from urllib.parse import urlsplit
 from websocket import create_connection
 from websocket import (WebSocketConnectionClosedException,
                        WebSocketTimeoutException)
@@ -229,8 +229,12 @@ _RECONNECT_SAFE = ("Page.captureScreenshot", "DOM.getDocument")
 class DoubaoCDP:
     """连接豆包客户端"""
 
-    def __init__(self, port: int = DEFAULT_CDP_PORT, timeout: int = 60):
-        self.port = port
+    def __init__(self, port: int = None, timeout: int = 60):
+        from .runtime import background_desktop, port_number, requires_verification
+        self.port = port_number(port)
+        self._instance_mode = (requires_verification(), background_desktop())
+        self._target_id = None
+        self._owner_identity = None
         self.timeout = timeout
         self.ws = None
         self._mid = 0
@@ -257,55 +261,93 @@ class DoubaoCDP:
     def base(self) -> str:
         return f"http://127.0.0.1:{self.port}"
 
+    def _verify_owner(self):
+        from . import instances, runtime
+        mode = (instances.requires_verification(), runtime.background_desktop())
+        if mode != self._instance_mode:
+            raise CDPError("实例模式已变化，拒绝重连")
+        if not mode[0]:
+            return
+        if self.port == DEFAULT_CDP_PORT or self.port != runtime.port_number():
+            raise CDPError("独立实例必须使用配置的非主端口")
+        identity = instances.verified_identity(self.port)
+        if self._owner_identity not in (None, identity):
+            raise CDPError("调试端口所属进程已变化，拒绝继续")
+        self._owner_identity = identity
+
+    def _local_json(self, path, timeout):
+        # A direct HTTPConnection never uses proxy environment variables or follows redirects.
+        self._verify_owner()
+        conn = HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        try:
+            conn.request("GET", path)
+            reply = conn.getresponse()
+            if reply.status != 200:
+                raise CDPError("本机调试接口未正常响应")
+            return json.loads(reply.read())
+        except (OSError, HTTPException, ValueError) as exc:
+            raise CDPError(f"调试端口 {self.port} 未就绪，未切换到其他实例") from exc
+        finally:
+            conn.close()
+
     def is_alive(self) -> bool:
         """CDP 端口是否可用"""
         try:
-            requests.get(f"{self.base}/json/version", timeout=3,
-                         proxies={"http": None, "https": None})
-            return True
-        except Exception:
+            data = self._local_json("/json/version", 3)
+            self._verify_owner()
+            return isinstance(data, dict) and bool(re.fullmatch(
+                rf"ws://127\.0\.0\.1:{self.port}/devtools/browser/[A-Za-z0-9_-]+",
+                data.get("webSocketDebuggerUrl", "")))
+        except (CDPError, TypeError):
             return False
 
     def _find_chat_target(self):
-        """找聊天主页面"""
-        tabs = requests.get(f"{self.base}/json", timeout=8,
-                            proxies={"http": None, "https": None}).json()
-        # 优先 chat 页面
+        """Only a unique Doubao chat page, or the previously bound target, is eligible."""
+        tabs = self._local_json("/json", 8)
+        if not isinstance(tabs, list):
+            raise CDPError("调试页面列表无效")
+        candidates = []
         for t in tabs:
-            if t.get("type") != "page":
+            if not isinstance(t, dict) or t.get("type") != "page":
                 continue
-            url = t.get("url", "")
-            if "doubao-chat" in url:
-                return t
-        raise CDPError("未找到 doubao-chat 页面，客户端主界面可能未加载")
+            if self._target_id is not None and t.get("id") != self._target_id:
+                continue
+            raw = t.get("url")
+            if not isinstance(raw, str) or not raw.startswith("doubao://doubao-chat/"):
+                continue
+            url = urlsplit(raw)
+            if url.path == "/chat" or url.path.startswith("/chat/"):
+                candidates.append(t)
+        if len(candidates) != 1:
+            raise CDPError("无法唯一确定原豆包聊天页面，请检查客户端窗口")
+        target = candidates[0]
+        tid = target.get("id")
+        if (not isinstance(tid, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", tid)
+                or target.get("webSocketDebuggerUrl") != f"ws://127.0.0.1:{self.port}/devtools/page/{tid}"):
+            raise CDPError("调试地址与指定端口或页面 ID 不符，未连接")
+        return target
 
     def connect(self):
-        if not self.is_alive():
-            raise CDPError(
-                f"CDP 端口 {self.port} 不可用。\n"
-                f"请用以下参数启动豆包客户端：\n"
-                f'  "{CLIENT_EXE}" --remote-debugging-port={self.port}'
-            )
+        if self.ws is not None:
+            self.close()
         target = self._find_chat_target()
-        self._page_url = target.get("url")
+        self._verify_owner()
+        # Supply a pre-connected loopback socket: older websocket-client releases
+        # ignore http_no_proxy when no explicit HTTP proxy is configured.
+        peer = ("127.0.0.1", self.port)
+        raw = socket.create_connection(peer, timeout=self.timeout)
         try:
-            # suppress_origin=True：握手时不发 Origin 头。
-            # Chromium 111+ 只校验带 Origin 的连接，豆包内核 147 连
-            # http://127.0.0.1:9222 这个自身 origin 都拒绝（实测 403），
-            # 只有不带 Origin 才能过——所以不需要 --remote-allow-origins 参数。
-            self.ws = create_connection(
-                target["webSocketDebuggerUrl"],
-                timeout=self.timeout,
-                suppress_origin=True,
-            )
-        except Exception as e:
-            if "403" in str(e):
-                raise CDPError(
-                    "WebSocket 被 Chromium 拒绝（403）。确认连接时使用 "
-                    "suppress_origin=True；若仍失败，启动参数临时加 "
-                    f"--remote-allow-origins=http://127.0.0.1:{self.port}"
-                )
+            ws = create_connection(target["webSocketDebuggerUrl"], socket=raw,
+                                   timeout=self.timeout, suppress_origin=True, redirect_limit=0)
+            if ws.getstatus() != 101 or ws.sock is not raw or raw.getpeername() != peer:
+                raise CDPError("调试握手或目标地址不符，未连接")
+            self._verify_owner()
+        except Exception:
+            raw.close()
             raise
+        self.ws = ws
+        self._page_url = target["url"]
+        self._target_id = target["id"]
         return self
 
     def close(self):
@@ -324,43 +366,72 @@ class DoubaoCDP:
 
     # ---------- CDP 基础调用 ----------
 
-    def _call(self, method: str, params: dict = None, timeout: int = 90,
+    def _call(self, method: str, params: dict = None, timeout: float = 90,
               _retry: bool = True, _read_only: bool = False) -> dict:
+        """One monotonic budget in seconds for sending, receiving and any safe retry."""
         safe = method in _RECONNECT_SAFE or (method == "Runtime.evaluate" and _read_only)
-        if not self.ws:
-            raise CDPError("未连接，先调用 connect()")
-        self._mid += 1
-        mid = self._mid
-        payload = json.dumps({"id": mid, "method": method, "params": params or {}})
-        try:
-            self.ws.send(payload)
-        except Exception as e:
-            if safe and _retry and self._looks_like_drop(e):
-                self._reconnect()
-                return self._call(method, params, timeout, _retry=False)
-            raise CDPError(f"CDP 发送失败（{method}）: {type(e).__name__}: {e}")
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+
+        def remaining():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise CDPError(f"CDP 无响应（{method}，等待 {timeout:g}s）")
+            return left
+
+        while True:
+            ws = self.ws
+            if not ws:
+                raise CDPError("未连接，先调用 connect()")
+            if self._instance_mode[1] and not safe:
+                # Never send input if the private desktop has become active.
+                self._verify_owner()
+            self._mid += 1
+            mid = self._mid
+            payload = json.dumps({"id": mid, "method": method, "params": params or {}})
+            setter = getattr(ws, "settimeout", None)
+            getter = getattr(ws, "gettimeout", None)
+            previous = getter() if callable(getter) else self.timeout
+            phase = "发送"
             try:
-                msg = json.loads(self.ws.recv())
-            except Exception as e:
-                # 以前这里 break 后静默返回 {}，上层把 None 当成「没有消息」，
-                # 于是一路空转到超时，真实原因全丢。现在直接抛出。
-                # 但连接断了（客户端重启/页面刷新）不算死局：只读方法重连后重试一次。
-                if safe and _retry and self._looks_like_drop(e):
-                    self._reconnect()
-                    return self._call(method, params, timeout, _retry=False)
-                raise CDPError(f"CDP 读取失败（{method}）: {type(e).__name__}: {e}")
-            if msg.get("id") == mid:
-                if "error" in msg:
-                    raise CDPError(f"CDP 返回错误（{method}）: {msg['error']}")
-                return msg
-        raise CDPError(f"CDP 无响应（{method}，等待 {timeout}s）")
+                left = remaining()
+                if callable(setter):
+                    setter(left)
+                ws.send(payload)
+                phase = "读取"
+                while True:
+                    # CDP events unrelated to this request must not reset its deadline.
+                    left = remaining()
+                    if callable(setter):
+                        setter(left)
+                    msg = json.loads(ws.recv())
+                    remaining()
+                    if msg.get("id") != mid:
+                        continue
+                    if "error" in msg:
+                        raise CDPError(f"CDP 返回错误（{method}）: {msg['error']}")
+                    return msg
+            except CDPError:
+                raise
+            except Exception as exc:
+                if not (safe and _retry and self._looks_like_drop(exc)):
+                    raise CDPError(f"CDP {phase}失败（{method}）: {type(exc).__name__}: {exc}") from exc
+            finally:
+                # Always restore the same socket, never a replacement created on retry.
+                if callable(setter):
+                    try:
+                        setter(previous)
+                    except OSError:
+                        # A closed descriptor cannot be reused with the wrong timeout.
+                        pass
+            _retry = False
+            remaining()
+            self._reconnect()
+            remaining()
 
     @staticmethod
     def _looks_like_drop(e: Exception) -> bool:
         """这个异常是不是「连接没了」，而不是「等太久」或普通错误。"""
-        if isinstance(e, WebSocketTimeoutException):
+        if isinstance(e, (WebSocketTimeoutException, socket.timeout, TimeoutError)):
             return False
         if isinstance(e, (WebSocketConnectionClosedException, ConnectionError,
                           BrokenPipeError, OSError)):
@@ -371,7 +442,7 @@ class DoubaoCDP:
                                     "broken pipe", "connection reset"))
 
     def _reconnect(self) -> None:
-        """CDP 连接断了就重连（重新找 doubao-chat 目标，页面可能已经换了）"""
+        """重连必须仍是原进程和原页面，不切换到其他聊天窗口。"""
         try:
             self.close()
         except Exception:
@@ -380,13 +451,13 @@ class DoubaoCDP:
 
     def ev(self, expr: str, await_p: bool = False, timeout: int = 60000,
            read_only: bool = False):
-        """只有显式声明无副作用的脚本才允许掉线后重放一次。"""
+        """JS 超时保持毫秒，传输层另留一秒接收回执。仅只读脚本可重试。"""
         r = self._call("Runtime.evaluate", {
             "expression": expr,
             "returnByValue": True,
             "awaitPromise": await_p,
             "timeout": timeout,
-        }, _read_only=read_only)
+        }, timeout=timeout / 1000 + 1, _read_only=read_only)
         res = r.get("result") or {}
         if "exceptionDetails" in res:
             exc = res["exceptionDetails"]
@@ -401,7 +472,7 @@ class DoubaoCDP:
         """
         if not self.ws:
             self.connect()
-        r = self._call("Page.captureScreenshot", {"format": "png"}, timeout=15000)
+        r = self._call("Page.captureScreenshot", {"format": "png"}, timeout=15)
         data = (r.get("result") or {}).get("data") or ""
         if not data:
             raise CDPError("截图失败：CDP 返回空数据")
@@ -512,9 +583,8 @@ class DoubaoCDP:
         if not info["cdp_alive"]:
             return info
         try:
-            t = self._find_chat_target()
-            info["page_url"] = t.get("url")
             self.connect()
+            info["page_url"] = self._page_url
             info["title"] = self.ev("document.title")
             state = self.ev("""(() => {
               const input = document.querySelector('[data-testid="chat_input_input"]');
@@ -658,7 +728,7 @@ class DoubaoCDP:
         # 2) 会话不在侧边栏时，先试 CDP 层导航
         try:
             self._call("Page.navigate",
-                       {"url": f"doubao://doubao-chat/chat/{cid}"}, timeout=15000)
+                       {"url": f"doubao://doubao-chat/chat/{cid}"}, timeout=15)
         except CDPError:
             if self._wait_conv(cid, wait):
                 return self.current_conversation()
@@ -958,7 +1028,7 @@ class DoubaoCDP:
         before = self.ev("location.href", timeout=6000)
         try:
             self._call("Page.navigate", {
-                "url": f"chrome://doubao-chat/chat/{route}"}, timeout=8000)
+                "url": f"chrome://doubao-chat/chat/{route}"}, timeout=8)
             time.sleep(2.5)
             if kind in self._LIB_TABS:
                 self._click_tab(self._LIB_TABS[kind])
@@ -1006,7 +1076,7 @@ class DoubaoCDP:
         finally:
             if restore and before:
                 try:
-                    self._call("Page.navigate", {"url": before}, timeout=8000)
+                    self._call("Page.navigate", {"url": before}, timeout=8)
                     time.sleep(1.5)
                 except Exception:
                     pass
@@ -1066,7 +1136,7 @@ class DoubaoCDP:
             self._call("Input.dispatchMouseEvent", {
                 "type": t, "x": pos["x"], "y": pos["y"],
                 "button": "left", "clickCount": 1,
-            }, timeout=timeout)
+            }, timeout=timeout / 1000)
             time.sleep(0.15)
         return True
 
@@ -1095,7 +1165,7 @@ class DoubaoCDP:
         for event in ("keyDown", "keyUp"):
             self._call("Input.dispatchKeyEvent", {
                 "type": event, "windowsVirtualKeyCode": 27,
-                "key": "Escape", "code": "Escape"}, timeout=6000)
+                "key": "Escape", "code": "Escape"}, timeout=6)
 
     def _open_model_menu(self, timeout=6):
         if not self.ws:
@@ -1205,7 +1275,7 @@ class DoubaoCDP:
             self._call("Input.dispatchMouseEvent", {
                 "type": t, "x": pos["x"], "y": pos["y"],
                 "button": "left", "clickCount": 1,
-            }, timeout=6000)
+            }, timeout=6)
             time.sleep(0.15)
         return pos.get("t", "")
 
@@ -1265,7 +1335,7 @@ class DoubaoCDP:
         for t in ("mouseMoved", "mousePressed", "mouseReleased"):
             self._call("Input.dispatchMouseEvent", {
                 "type": t, "x": pos["x"], "y": pos["y"],
-                "button": "left", "clickCount": 1}, timeout=6000)
+                "button": "left", "clickCount": 1}, timeout=6)
             time.sleep(0.15)
 
         deadline = time.time() + max(4, timeout)
@@ -1277,7 +1347,7 @@ class DoubaoCDP:
             for t in ("keyDown", "keyUp"):
                 self._call("Input.dispatchKeyEvent", {
                     "type": t, "windowsVirtualKeyCode": 27,
-                    "key": "Escape", "code": "Escape"}, timeout=6000)
+                    "key": "Escape", "code": "Escape"}, timeout=6)
             raise CDPError(f"权限菜单里没有「{want}」")
 
         time.sleep(0.6)
@@ -1310,7 +1380,7 @@ class DoubaoCDP:
             for t in ("keyDown", "keyUp"):
                 self._call("Input.dispatchKeyEvent", {
                     "type": t, "windowsVirtualKeyCode": 27,
-                    "key": "Escape", "code": "Escape"}, timeout=6000)
+                    "key": "Escape", "code": "Escape"}, timeout=6)
             raise CDPError(f"执行环境菜单里没有「{want}」")
 
         deadline = time.time() + timeout
@@ -1356,7 +1426,7 @@ class DoubaoCDP:
         for t in ("mouseMoved", "mousePressed", "mouseReleased"):
             self._call("Input.dispatchMouseEvent", {
                 "type": t, "x": pos["x"], "y": pos["y"],
-                "button": "left", "clickCount": 1}, timeout=6000)
+                "button": "left", "clickCount": 1}, timeout=6)
             time.sleep(0.15)
 
         deadline = time.time() + max(4, timeout)
@@ -1368,7 +1438,7 @@ class DoubaoCDP:
             for t in ("keyDown", "keyUp"):
                 self._call("Input.dispatchKeyEvent", {
                     "type": t, "windowsVirtualKeyCode": 27,
-                    "key": "Escape", "code": "Escape"}, timeout=6000)
+                    "key": "Escape", "code": "Escape"}, timeout=6)
             raise CDPError(f"项目列表里没有以「{want}」开头的项")
         time.sleep(0.8)
         return {"project": hit, "changed": True, "before": before}
@@ -1462,14 +1532,14 @@ class DoubaoCDP:
         if not self.ws:
             self.connect()
 
-        doc = self._call("DOM.getDocument", {"depth": 0}, timeout=15000)
+        doc = self._call("DOM.getDocument", {"depth": 0}, timeout=15)
         root = ((doc.get("result") or {}).get("root") or {}).get("nodeId")
         if not root:
             raise CDPError("拿不到 DOM 根节点，客户端可能还没加载完")
         node = self._call("DOM.querySelector", {
             "nodeId": root,
             "selector": '[data-testid="upload-file-input"]',
-        }, timeout=15000)
+        }, timeout=15)
         node_id = (node.get("result") or {}).get("nodeId")
         if not node_id:
             raise CDPError("找不到上传用的 file input（[data-testid=upload-file-input]），"
@@ -1489,7 +1559,7 @@ class DoubaoCDP:
             self._require_empty_input(allow_skill=self.last_capabilities.get("skill"))
             self._checked_conversation(conversation_id)
         self._call("DOM.setFileInputFiles", {"files": paths, "nodeId": node_id},
-                   timeout=30000)
+                   timeout=30)
 
         # 在同一帧按文件名精确计数。已有附件、同名少一份、只命中后缀均不能通过。
         deadline = time.time() + max(5, wait)
@@ -1657,7 +1727,7 @@ class DoubaoCDP:
         for t in ("mouseMoved", "mousePressed", "mouseReleased"):
             self._call("Input.dispatchMouseEvent", {
                 "type": t, "x": p["x"], "y": p["y"],
-                "button": "left", "clickCount": 1}, timeout=6000)
+                "button": "left", "clickCount": 1}, timeout=6)
             time.sleep(0.2)
         return True
 
@@ -1686,7 +1756,7 @@ class DoubaoCDP:
         for t in ("mouseMoved", "mousePressed", "mouseReleased"):
             self._call("Input.dispatchMouseEvent", {
                 "type": t, "x": p["x"], "y": p["y"],
-                "button": "left", "clickCount": 1}, timeout=6000)
+                "button": "left", "clickCount": 1}, timeout=6)
             time.sleep(0.2)
         return p.get("k", "")
 
@@ -1810,7 +1880,7 @@ class DoubaoCDP:
         for t in ("mouseMoved", "mousePressed", "mouseReleased"):
             self._call("Input.dispatchMouseEvent", {
                 "type": t, "x": p["x"], "y": p["y"],
-                "button": "left", "clickCount": 1}, timeout=6000)
+                "button": "left", "clickCount": 1}, timeout=6)
             time.sleep(0.15)
         time.sleep(0.4)
         self._verify_panel(cid, panel, cancel_check)
@@ -1835,7 +1905,7 @@ class DoubaoCDP:
                     "type": t, "windowsVirtualKeyCode": 13,
                     "nativeVirtualKeyCode": 13, "key": "Enter",
                     "code": "Enter", "text": "\r", "unmodifiedText": "\r"},
-                    timeout=6000)
+                    timeout=6)
                 time.sleep(0.12)
         time.sleep(1.0)
         self._checked_conversation(cid)
@@ -1960,7 +2030,7 @@ class DoubaoCDP:
         for t in ("mouseMoved", "mousePressed", "mouseReleased"):
             self._call("Input.dispatchMouseEvent", {
                 "type": t, "x": x, "y": y,
-                "button": "left", "clickCount": 1}, timeout=6000)
+                "button": "left", "clickCount": 1}, timeout=6)
             time.sleep(0.15)
 
     def stop_generation(self) -> dict:
@@ -2670,14 +2740,15 @@ def status() -> dict:
     return DoubaoCDP().status()
 
 
-def launch_client(port: int = DEFAULT_CDP_PORT) -> bool:
+def launch_client(port: int = None) -> bool:
     """启动客户端并带 CDP 端口"""
     try:
-        subprocess.Popen(
-            [CLIENT_EXE, f"--remote-debugging-port={port}"],
-            creationflags=0x00000008,  # DETACHED_PROCESS
-        )
-        return True
+        from . import instances, runtime
+        selected = runtime.port_number(port)
+        isolated = instances.requires_verification()
+        if isolated and (selected == DEFAULT_CDP_PORT or selected != runtime.port_number()):
+            return False
+        return bool(instances.launch(selected, isolated=isolated).get("ok"))
     except Exception:
         return False
 

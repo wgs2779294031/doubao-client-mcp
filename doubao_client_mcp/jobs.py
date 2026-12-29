@@ -108,6 +108,15 @@ def listing(limit=30, status=""):
         return dict(ok=True, port=port_number(), tasks=[dict(r) for r in rows])
 
 
+def has_unfinished():
+    """Protect active and ambiguous deliveries when closing a dedicated client."""
+    with _store() as db:
+        port = port_number()
+        return bool(db.execute("SELECT 1 FROM turns WHERE port=? LIMIT 1", (port,)).fetchone()
+                    or db.execute("SELECT 1 FROM jobs WHERE port=? AND status NOT IN "
+                                  "('done','cancelled','failed') LIMIT 1", (port,)).fetchone())
+
+
 def forget(task_id):
     """Delete one local record only. No action on the Doubao account."""
     with _store() as db:

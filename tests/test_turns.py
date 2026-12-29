@@ -15,6 +15,8 @@ class Clock:
     def time(self):
         return self.now
 
+    monotonic = time
+
     def sleep(self, duration):
         self.now += duration
 

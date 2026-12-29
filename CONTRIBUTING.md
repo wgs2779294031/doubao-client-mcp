@@ -1,93 +1,59 @@
 # 贡献指南
 
-欢迎一起改。这个项目最大的维护成本是**跟着豆包客户端改版修选择器**，任何一条能减少
-下次失效的工作都值得提 PR。
+这个项目维护 Windows 豆包客户端的 MCP 和命令行入口。贡献选择器、错误处理或传输支持时，请带上能离线重现问题的样例。涉及账号、文件和界面的测试按需单独运行。
 
-## 适合上手的方向
+## 本地开发
 
-| 方向 | 说明 |
-|---|---|
-| 选择器适配 | 新版客户端改了 `data-testid` 或 DOM 结构，回复取不到 / 取错 |
-| 长任务句柄 | 协议层已并发，但调用方仍要等整段回复。可接入 Tasks 扩展，改成任务句柄 + 轮询，避免长任务撞客户端超时 |
-| 跨平台 | 只在 Windows 验证过；macOS / Linux 的客户端路径、启动方式都还没做 |
-| 稳定性 | 发送失败、回复为空、CDP 断连的诊断信息可以更具体 |
-| 文档与测试 | 新的边界用例、错误提示、使用说明 |
+使用 Python 3.12 可以覆盖离线、安装包和命令行测试。运行库最低支持 Python 3.8。依赖声明位于 `pyproject.toml` 与 `requirements.txt`。
 
-## 开发环境
-
-- Windows 10/11（当前唯一验证过的平台）
-- Python 3.10+，`pip install -r requirements.txt`
-- 豆包桌面客户端，需带 `--remote-debugging-port=9222` 启动
-- 代码位置：实现都在 `doubao_client_mcp/`（`server.py` 是 MCP 服务端，`cdp_client.py` 是 CDP 客户端）；
-  根目录的 `server.py`、`cdp_client.py` 只是兼容入口，改代码请改包内的文件
-- 调试时建议直接用命令行跑，不要每次都配 MCP 客户端：
-
-```bash
-python server.py --list-tools
-python server.py --call doubao_status --args "{}"
-python server.py --call doubao_ask --args "{\"question\":\"你好\"}"
+```powershell
+python -m pip install -r requirements.txt "setuptools>=68" wheel
+python scripts/check_offline.py
+python scripts/check_wheel.py
 ```
 
-## 提交前必须通过
+第一项检查逐个运行审计和离线脚本，隔离数据目录并阻止测试子进程连接本机或远程服务。第二项需要 Python 3.11 以上和支持 `--python` 的 pip，从干净源码副本构建 wheel，在临时虚拟环境中安装，再比较版本、stdio 握手和工具定义。GitHub Actions 在 Windows 与 Ubuntu 执行以上检查。
 
-```bash
-python audit.py                 # 必须 0 命中
-python audit_selftest.py        # 8/8，验证审计规则本身没坏
-python tests/test_extract.py    # 回复文本清洗
-python tests/test_select.py     # 回复节点选取（不需要开客户端）
-python tests/test_mcp_stdio.py  # 协议冒烟
+- 修改协议或参数时同步调整 `tests/test_mcp_stdio.py`、协议和 CLI 测试，确保中文、换行、代码缩进和空参数行为一致。
+- 改动输入、模型、工作台或文件选择器时，使用合成页面覆盖按钮消失、菜单重排、延迟确认、资料未完全加载等情况。只读断线重试要验证原页面。对输入、点击和发送不能盲目重放。
+- 改动任务时验证重试、取消、跨进程取回、旧会话和晚到回复。改变实例模式时应复核本地缓存不会串用。
+- 改动独立桌面时验证当前输入桌面、程序、专用配置、端口和进程创建时间。不得在验证失败后回退到主窗口。退出只能请求受管实例正常结束，并等待进程确认。
+- 增加云文件或媒体支持时，覆盖错误会话、内容变化、过大响应、重名、断点续传和校验失败。避免将临时下载地址写入诊断或公开日志。
+
+## 可选测试
+
+Windows 上可以单独运行一个不显示窗口的桌面归属测试。它只使用短时 Python 子进程。
+
+```powershell
+$env:DOUBAO_TEST_DESKTOP = "1"
+python tests/test_desktop.py
+Remove-Item Env:DOUBAO_TEST_DESKTOP
 ```
 
-需要真发消息的端到端测试默认关闭，手动开：
+有 Playwright 和 Edge 的环境可以启用合成浏览器样例。脚本使用测试页面，不需要豆包账号。
 
-```bash
-set DOUBAO_E2E=1 && python tests/test_e2e.py
+```powershell
+$env:DOUBAO_SYNTHETIC_BROWSER = "1"
+python tests/test_capabilities.py
+python tests/test_rich.py
+Remove-Item Env:DOUBAO_SYNTHETIC_BROWSER
 ```
 
-## 不要提交
+**真实客户端验收会创建两段测试会话，可能消耗额度。** 仅在账号所有者同意后运行。推荐先按 README 登录专用实例并确认状态。后台模式会发送一个临时中文文本附件。若使用主窗口模式，第二条会让本地工作任务读取一个临时文件，且会切换客户端界面。
 
-- `mcp.local.json`（本机路径）、`audit.words.local.txt`（本机敏感词）、`_backup/`
-- 任何真实机器名、设备 ID、账号、手机号、内网 IP、个人目录路径
-- 截图里的会话内容
-
-`audit.py` 会扫这些模式；新增文件后跑一遍再提。
-
-## 改选择器的约定
-
-1. **不要用「取最长文本」这种兜底**。实测 `[data-testid*="message"]` 会命中整个会话容器
-   （`message-list`），页面滚动时会把历史对话当成回复返回。
-2. 优先锚定 `[data-testid="message_text_content"]`，缺失再退化到 `message_content`，
-   最后才用模糊匹配，并显式排除 `message-list`、`message_action_bar`。
-3. 本轮回复的判定以**提问气泡**为锚点：找文本等于本次提问的节点，只取 DOM 顺序在其之后的。
-   找不到提问气泡就报错，不要返回旧回答。
-4. 改了选取逻辑，就在 `tests/test_select.py` 里加一条用例，尤其是「只有旧问答、没有本轮提问
-   → 必须返回空」这类反例。
-
-## 报 Bug 请带上
-
-- 豆包客户端版本（设置 → 关于）和 Windows 版本
-- `python server.py --call doubao_status --args "{}"` 的完整输出
-- 复现步骤，以及服务端 stderr 里的报错
-- 如果是「取不到回复 / 取到旧回复」，附一条脱敏后的 DOM 片段（`message_text_content` 附近）
-
-## 发布新版本
-
-包在 PyPI 上叫 [`doubao-client-mcp`](https://pypi.org/project/doubao-client-mcp/)，发布流程：
-
-```bash
-# 1. 改 doubao_client_mcp/__init__.py 和 pyproject.toml 里的版本号
-# 2. 构建
-python -m build --sdist --wheel
-# 3. 校验后上传（需要 .pypirc 里的 API token）
-python -m twine check dist/*
-python -m twine upload dist/*
-# 4. 在 GitHub 打同名 tag 的 Release，写变更说明
+```powershell
+$env:DOUBAO_DESKTOP = "background"
+$env:DOUBAO_E2E = "1"
+python tests/test_e2e.py
+Remove-Item Env:DOUBAO_E2E
 ```
 
-发布前跑一遍「提交前必须通过」的全部命令。PyPI 上同一版本号只能传一次，传错了只能升版本号重发。
+检查 `desktop_verified`、`usable`、消息和产物归属。记录客户端版本、验证范围及未验证的条件。请勿把私人资料当作测试夹具。没有明确授权时不要发送额外消息、开通权限或生成付费素材。
 
-## PR
+## 反馈与发布
 
-- 一个 PR 只做一件事，标题写清楚改的是哪一层（选择器 / 协议 / 文档 / 测试）
-- 说明「怎么验证的」：跑了哪些命令、在哪个客户端版本上试的
-- 不要求签名、不要求 CLA；合并后按 MIT 发布
+报告问题时附上复现命令、预期、实际状态和 `doubao_doctor` 输出。先检查内容，避免提交凭据、完整对话、调试端口列表、用户目录、缓存、截图或安装器生成的本机配置。可将需要排除的私人标识放进已忽略的 `audit.words.local.txt`，每行一个。
+
+提交前执行 `git diff --check` 和上面的离线检查。PR 请注明验证范围及兼容性影响。贡献沿用 MIT 许可。
+
+发布时同步更新包版本和项目版本，从相同的干净提交构建 sdist、wheel 并运行 `python -m twine check --strict`。在新的虚拟环境中用构建好的包复测，再发布对应的 GitHub 标签、Release 和 PyPI 版本。检查发布后的文件摘要、安装入口及工具清单。只上传当前版本的确切文件，避免上传旧构建物。

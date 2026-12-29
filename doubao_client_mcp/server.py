@@ -17,10 +17,14 @@
 import sys
 import os
 import json
+import re
 import time
 import hashlib
 import threading
-import subprocess
+import argparse
+
+from .validation import validate
+from . import diagnostics
 from concurrent.futures import ThreadPoolExecutor
 
 # stdio 必须固定 UTF-8：Windows 上按区域设置可能退化成 GBK，
@@ -51,7 +55,7 @@ def negotiate_protocol(want: str) -> str:
     规范要求服务端回自己支持的版本，由客户端决定继续还是断开；
     把客户端的版本原样抄回去等于虚报能力。
     """
-    want = (want or "").strip()
+    want = want.strip() if isinstance(want, str) else ""
     return want if want in SUPPORTED_PROTOCOLS else LATEST_PROTOCOL
 
 
@@ -120,7 +124,7 @@ TOOLS = [
                     "type": "boolean",
                     "description": (
                         "可选，跑完把界面切回调用前的那个会话（默认 false）。"
-                        "工作模式会新开会话并占住窗口，开着这个不打扰正在看的东西。"
+                        "恢复只在任务结束时尝试，期间仍会切页。避免打扰请用独立桌面。"
                     ),
                     "default": False
                 },
@@ -399,15 +403,14 @@ TOOLS = [
         "description": (
             "启动豆包客户端并开启 CDP 调试端口。"
             "如果 doubao_status 显示不可用，可先调用此工具。"
-            "注意：若客户端已在运行但没开 CDP，需要先手动关闭再调用。"
+            "使用当前 MCP 的桌面配置。DOUBAO_DESKTOP=background 时只启动独立桌面。"
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "port": {
                     "type": "integer",
-                    "description": "CDP 端口，默认 9222",
-                    "default": 9222
+                    "description": "默认使用 MCP 配置，独立桌面默认 9444，交互式主实例默认 9222"
                 }
             }
         }
@@ -431,13 +434,13 @@ def _register(name, description, properties, required=()):
 _TID = {"type": "string", "description": "后台任务 ID，可在重启后使用"}
 _REQUEST = {"type": "string", "description": "调用方请求号。相同请求号只派发一次"}
 _BACKGROUND = {"type": "boolean", "default": False,
-               "description": "确认发送后立即返回任务 ID。任务状态和结果保存在本机，可续等或清除。"}
+               "description": "确认发送后立即返回任务 ID。此选项不隔离窗口，需要另配 DOUBAO_DESKTOP=background。"}
 for _name in ("doubao_ask", "doubao_ask_file"):
     _SCHEMAS[_name].update(background=_BACKGROUND, request_id=_REQUEST)
 for _name in ("doubao_wait", "doubao_choose"):
     _SCHEMAS[_name]["task_id"] = _TID
-_SCHEMAS["doubao_launch"]["isolated"] = {"type": "boolean", "default": False,
-    "description": "显式创建独立的用户目录，需要单独登录。请设置独立端口及 DOUBAO_ISOLATED=1。"}
+_SCHEMAS["doubao_launch"]["isolated"] = {"type": "boolean",
+    "description": "默认遵循 MCP 配置。独立用户目录需单独登录，后台桌面始终使用独立目录。"}
 _register("doubao_tasks", "列出本机已登记的后台任务，不切换窗口，不读取对话正文。",
           {"limit": {"type": "integer", "default": 30}, "status": {"type": "string"}})
 _register("doubao_task", "读取已保存的任务。refresh 回到原会话收取进度或结果，cancel 尝试停止本轮，"
@@ -461,8 +464,10 @@ _register("doubao_cloud_cache_clear", "清除本机已缓存的云文件分块�
           {"conversation_id": _CID, "older_than_days": {"type": "number", "default": 0, "minimum": 0}})
 _REPLY = {"task_id": _TID, "conversation_id": _CID,
           "answer_id": {"type": "string", "description": "助手消息 ID，来自 ask、wait 或 messages"}}
-_register("doubao_sources", "读取指定助手消息里可见的引用卡片和正文链接，二者分别标记。"
-          "传 task_id，或同时传 conversation_id 与 answer_id。", dict(_REPLY))
+_register("doubao_sources", "分别读取指定回复的引用卡片、检索参考资料和正文链接。"
+          "传 task_id，或同时传 conversation_id 与 answer_id。", dict(
+          _REPLY, expand={"type": "boolean", "default": True,
+                          "description": "临时展开该条回复中的搜索资料列表，读完尝试恢复"}))
 _register("doubao_media", "将该条助手消息中可取回的图片或视频保存到本机，重名保留旧文件。"
           "传 task_id，或同时传 conversation_id 与 answer_id。", dict(
           _REPLY, dest={"type": "string", "description": "保存目录，默认 ~/Doubao/media/会话ID"},
@@ -510,6 +515,65 @@ _register("doubao_collect", "按提交顺序收取一批任务。已完成的直
 }, ["task_ids"])
 
 
+_register("doubao_doctor", "生成可分享的环境自检，省略会话、路径、账号及页面文字。"
+          "可写入指定的本地 JSON 文件，拒绝覆盖。", {
+    "destination": {"type": "string", "description": "可选，已有目录下的绝对 .json 路径"}
+})
+_SCHEMAS["doubao_launch"]["port"].update(minimum=1, maximum=65535)
+_SCHEMAS["doubao_ask"]["question"]["minLength"] = 1
+_SCHEMAS["doubao_ask_file"]["question"]["minLength"] = 1
+_SCHEMAS["doubao_ask_file"]["path"]["minLength"] = 1
+_SCHEMAS["doubao_ask"]["files"]["items"]["minLength"] = 1
+_SCHEMAS["doubao_cloud_get"]["max_bytes"]["minimum"] = 1
+INPUT_SCHEMAS = {item["name"]: item["inputSchema"] for item in TOOLS}
+for _schema in INPUT_SCHEMAS.values():
+    _schema["additionalProperties"] = False
+    if "timeout" in _schema["properties"]:
+        _schema["properties"]["timeout"]["minimum"] = 0
+_SCHEMAS["doubao_batch"]["tasks"]["items"]["additionalProperties"] = False
+
+
+class _InputError(ValueError):
+    """An intentional argument error safe to show to the caller."""
+
+
+def _validate_args(name, args):
+    try:
+        validate(args, INPUT_SCHEMAS[name])
+    except ValueError as exc:
+        # validate reports schema field names and indices, never the input values.
+        raise _InputError(str(exc)) from None
+
+
+def _error_text(exc):
+    """Keep actionable tool errors, never echo arbitrary library or OS messages."""
+    if isinstance(exc, (_InputError, CDPError, CloudFetchError)):
+        return str(exc)
+    if isinstance(exc, OSError):
+        return "系统操作失败，请检查文件、权限或客户端连接"
+    if isinstance(exc, ValueError):
+        # Older helpers use plain ValueError. Only pass through fixed instructions.
+        if str(exc) in (
+            "request_id 对应另一份任务参数，请使用新的请求号", "当前实例找不到这个任务号",
+            "请提供有效的会话 ID", "请提供非空的会话 ID 列表，省略时才会查侧栏",
+            "请提供 JSON 或 Markdown 文件的绝对路径", "已要求独立实例，禁止使用主端口 9222",
+            "DOUBAO_DESKTOP 仅支持 interactive 或 background，未连接客户端",
+            "DOUBAO_ISOLATED 应为 0 或 1，未连接客户端",
+            "端口必须为十进制整数", "端口必须在 1 到 65535 之间",
+        ):
+            return str(exc)
+        return "参数或配置无效，请检查工具参数、任务号及实例配置"
+    return "工具执行异常，请先核对当前任务状态，避免重复操作"
+
+
+def _doctor(args, cancel):
+    try:
+        status = tool_doubao_status()
+    except Exception:
+        status = {"error": True}
+    return diagnostics.report(status, args.get("destination", ""))
+
+
 def client():
     port = port_number()
     return DoubaoCDP() if port == DEFAULT_CDP_PORT else DoubaoCDP(port=port)
@@ -555,7 +619,7 @@ def _pending(exc, cid=""):
     if isinstance(exc, SendUnknown):
         return dict(ok=False, status="send_unknown", conversation_id=cid,
                     error=str(exc), hint="请先核对本轮记录，避免重复发送")
-    return dict(ok=False, status="error", error=str(exc), conversation_id=cid, **_shot_note())
+    return dict(ok=False, status="error", error=_error_text(exc), conversation_id=cid, **_shot_note())
 
 
 def _turn(operation, cid="", restore=False, resume=False, job=None, task_id=""):
@@ -565,7 +629,7 @@ def _turn(operation, cid="", restore=False, resume=False, job=None, task_id=""):
         if task_id:
             job = jobs.get(task_id)
             if cid and cid != job.cid:
-                raise ValueError("任务与会话 ID 不匹配")
+                raise _InputError("任务与会话 ID 不匹配")
             if job.result["status"] in jobs.FINAL:
                 return job.view()
             if not job.cid or not job.context.get("confirmed"):
@@ -627,7 +691,8 @@ def _turn(operation, cid="", restore=False, resume=False, job=None, task_id=""):
                     if context.get(field):
                         result[field] = context[field]
                 if result["status"] == "done" and result.get("answer_id"):
-                    result.update(rich.collect_rich(db, cid, result["answer_id"]))
+                    result.update(rich.collect_rich(db, cid, result["answer_id"],
+                                                    expand=instances.background_desktop()))
                     result["retrieved_at"] = int(time.time())
                 return job.update(context, result) if job else result
             finally:
@@ -654,7 +719,7 @@ def _turn(operation, cid="", restore=False, resume=False, job=None, task_id=""):
             else:
                 status = "cancelled" if cancelled else "failed"
             if job:
-                failure = dict(ok=False, status=status, error=str(exc))
+                failure = dict(ok=False, status=status, error=_error_text(exc))
                 if cancelled and status == "running":
                     failure = dict(ok=True, status=status, hint="等待已取消，未确认客户端停止，可续等")
                 recorded = job.update(context, failure)
@@ -765,10 +830,8 @@ def tool_doubao_conversations(limit: int = 20, keyword: str = "") -> dict:
             "count": len(items),
             "conversations": items,
         }
-    except CDPError as e:
-        return {"ok": False, "error": str(e), "hint": _hint(), **_shot_note()}
     except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint(), **_shot_note()}
+        return {"ok": False, "error": _error_text(e), "hint": _hint(), **_shot_note()}
 
 
 def tool_doubao_conversation() -> dict:
@@ -776,10 +839,8 @@ def tool_doubao_conversation() -> dict:
         with client() as db:
             conv = db.current_conversation()
         return {"ok": bool(conv.get("conversation_id")), **conv}
-    except CDPError as e:
-        return {"ok": False, "error": str(e), "hint": _hint(), **_shot_note()}
     except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint(), **_shot_note()}
+        return {"ok": False, "error": _error_text(e), "hint": _hint(), **_shot_note()}
 
 
 def tool_doubao_messages(conversation_id: str = "", limit: int = 30,
@@ -789,10 +850,8 @@ def tool_doubao_messages(conversation_id: str = "", limit: int = 30,
             r = db.history(conversation_id=(conversation_id or None),
                            limit=limit, max_chars=max_chars)
         return {"ok": True, **r}
-    except CDPError as e:
-        return {"ok": False, "error": str(e), "hint": _hint(), **_shot_note()}
     except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint(), **_shot_note()}
+        return {"ok": False, "error": _error_text(e), "hint": _hint(), **_shot_note()}
 
 
 def tool_doubao_library(kind: str = "workbench", limit: int = 30,
@@ -802,20 +861,18 @@ def tool_doubao_library(kind: str = "workbench", limit: int = 30,
             r = db.library(kind=kind, limit=limit, keyword=keyword,
                            restore=restore)
         return {"ok": True, **r}
-    except CDPError as e:
-        return {"ok": False, "error": str(e), "hint": _hint(), **_shot_note()}
     except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint(), **_shot_note()}
+        return {"ok": False, "error": _error_text(e), "hint": _hint(), **_shot_note()}
 
 
 def tool_doubao_ask_file(question: str, path: str, timeout: int = 600,
                          conversation_id: str = "", cancel=None, background=False, request_id="") -> dict:
     if not os.path.exists(path):
-        return {"ok": False, "error": f"路径不存在: {path}"}
+        return {"ok": False, "error": "指定路径不存在，请检查 path"}
     prompt = f"请读取这个本地路径：{os.path.abspath(path)}\n\n{question}"
     result = tool_doubao_ask(prompt, timeout, conversation_id, cancel,
                               mode="work", env="local", background=background, request_id=request_id)
-    return dict(result, path=path)
+    return dict(result, path=path) if result.get("ok") else result
 
 
 def tool_doubao_cloud_get(conversation_id: str = "", path: str = "",
@@ -843,10 +900,8 @@ def tool_doubao_models() -> dict:
             items = db.list_models()
             cur = db.current_model()
         return {"ok": bool(items), "current": cur, "count": len(items), "models": items}
-    except CDPError as e:
-        return {"ok": False, "error": str(e), "hint": _hint(), **_shot_note()}
     except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint(), **_shot_note()}
+        return {"ok": False, "error": _error_text(e), "hint": _hint(), **_shot_note()}
 
 
 def tool_doubao_status() -> dict:
@@ -867,6 +922,13 @@ def tool_doubao_status() -> dict:
         if health.get("options_panel"):
             warnings.append("界面上有待选的选项面板，可用 doubao_choose 回答")
     st["selectors_ok"] = (not missing) if health and not health.get("error") else None
+    st["isolated"] = instances.requires_verification()
+    st["desktop"] = "background" if instances.background_desktop() else "interactive"
+    st["desktop_verified"] = bool(instances.background_desktop() and st.get("cdp_alive"))
+    if instances.background_desktop() and st.get("logged_in") is False:
+        warnings.append("后台专用配置未登录，请在本机使用相同的端口和数据目录运行 --login")
+    if st["isolated"] and not st.get("cdp_alive"):
+        warnings.append("未确认指定实例的端口和窗口归属，未连接其他实例")
     st["warnings"] = warnings
     # 关键节点缺失（改版或没加载完）时不算可用，别让调用方白跑一趟
     st["usable"] = bool(st.get("cdp_alive") and st.get("has_input")
@@ -876,7 +938,7 @@ def tool_doubao_status() -> dict:
     return st
 
 
-def tool_doubao_launch(port=None, isolated=False, cancel=None):
+def tool_doubao_launch(port=None, isolated=None, cancel=None):
     return instances.launch(port, isolated=isolated, cancel=cancel)
 
 
@@ -896,19 +958,19 @@ def _message_output(args, cancel, save=False):
         if save:
             return rich.save_media(db, cid, aid, args.get("dest",""), args.get("index",0),
                                    args.get("max_bytes",rich.DEFAULT_MEDIA_BYTES),cancel)
-        data = rich.collect_rich(db,cid,aid)
+        data = rich.collect_rich(db, cid, aid, expand=args.get("expand", True))
         return dict(data, ok=data["rich_status"]=="ok", conversation_id=cid, answer_id=aid)
 
 
 def _recover_job(job, cid, timeout, cancel):
     """Match an uncertain receipt to an explicit conversation. Never send again."""
     if not cid or (job.cid and job.cid != cid):
-        raise ValueError("恢复需要明确指定原任务会话，且不能与已知 ID 冲突")
+        raise _InputError("恢复需要明确指定原任务会话，且不能与已知 ID 冲突")
     if job.result["status"] not in ("dispatching", "send_unknown") or not job.context.get("question_hash"):
         return dict(job.view(), hint="没有待核对的发送记录")
     pending = jobs.active(cid)
     if (pending and pending.id != job.id) or load_turn(cid).get("managed_send"):
-        raise ValueError("这个会话已有其他待收取的任务")
+        raise _InputError("这个会话已有其他待收取的任务")
     with client() as db:
         db.open_conversation(cid)
         db._checked_conversation(cid)
@@ -949,16 +1011,16 @@ def tool_doubao_task(task_id, action="get", timeout=8, cancel=None, conversation
             if outcome.get("stopped"):
                 return job.update(job.context, dict(ok=True, status="cancelled", **outcome))
             return dict(job.view(), **outcome)
-    raise ValueError("未知任务操作")
+    raise _InputError("未知任务操作")
 
 
 def _batch(args, cancel):
     items = args.get("tasks") or []
     if not items or not isinstance(items, list):
-        raise ValueError("请提供任务列表")
+        raise _InputError("请提供任务列表")
     for item in items:
         if not isinstance(item, dict) or not isinstance(item.get("question"), str) or not item["question"].strip():
-            raise ValueError("每项都需要 question")
+            raise _InputError("每项都需要 question")
     out = []
     for i, task in enumerate(items):
         if cancel and cancel():
@@ -971,7 +1033,7 @@ def _batch(args, cancel):
         except CancelledError:
             raise
         except Exception as e:
-            r = dict(ok=False, status="error", error=str(e))
+            r = dict(ok=False, status="error", error=_error_text(e))
         out.append(r)
         if r.get("status") in ("blocked", "awaiting_choice", "send_unknown"):
             break
@@ -986,10 +1048,10 @@ def _compare(args, cancel):
     models = args.get("models")
     if not isinstance(models, list) or len(models) < 2 or any(
             not isinstance(m, str) or not m.strip() for m in models):
-        raise ValueError("请提供至少两个不同的模型名称")
+        raise _InputError("请提供至少两个不同的模型名称")
     models = [m.strip() for m in models]
     if len(set(models)) != len(models):
-        raise ValueError("模型列表中有重复名称")
+        raise _InputError("模型列表中有重复名称")
     shared = {k: args[k] for k in _compare_props if k != "request_id" and k in args}
     batch = _batch({"tasks": [dict(shared, model=m) for m in models],
                     "request_id": args.get("request_id")}, cancel)
@@ -1003,7 +1065,7 @@ def _compare(args, cancel):
 def _collect(args, cancel):
     ids = args.get("task_ids")
     if not isinstance(ids, list) or not ids or not all(isinstance(t, str) and t for t in ids):
-        raise ValueError("请提供任务号列表")
+        raise _InputError("请提供任务号列表")
     action = "refresh" if args.get("refresh", True) else "get"
     results = []
     for task_id in ids:
@@ -1015,7 +1077,7 @@ def _collect(args, cancel):
         except CancelledError:
             raise
         except Exception as e:
-            result = dict(ok=False, status="error", task_id=task_id, error=str(e))
+            result = dict(ok=False, status="error", task_id=task_id, error=_error_text(e))
         results.append(result)
         if action == "refresh" and result.get("status") in {"blocked", "awaiting_choice"}:
             break
@@ -1048,6 +1110,7 @@ def _hint() -> str:
 
 
 DISPATCH = {
+    "doubao_doctor": _doctor,
     "doubao_ask": lambda a, c=None: tool_doubao_ask(
         a.get("question", ""), int(a.get("timeout", 300)),
         a.get("conversation_id", ""), c, a.get("mode", "work"),
@@ -1083,7 +1146,7 @@ DISPATCH = {
     "doubao_wait": lambda a, c=None: tool_doubao_wait(
         a.get("conversation_id", ""), int(a.get("timeout", 600)), c, a.get("task_id", "")),
     "doubao_status": lambda a, c=None: tool_doubao_status(),
-    "doubao_launch": lambda a, c=None: tool_doubao_launch(port_number(a.get("port")), a.get("isolated", False), c),
+    "doubao_launch": lambda a, c=None: tool_doubao_launch(port_number(a.get("port")), a.get("isolated"), c),
     "doubao_tasks": lambda a, c=None: jobs.listing(a.get("limit",30),a.get("status","")),
     "doubao_task": lambda a, c=None: tool_doubao_task(a.get("task_id",""),a.get("action","get"),
                                                     int(a.get("timeout",8)), c, a.get("conversation_id","")),
@@ -1214,12 +1277,7 @@ def _invoke(name, args, cancel=None):
             return job.view()
     port = port_number(args.get("port") if name == "doubao_launch" else None)
     with window_lock(port, cancel):
-        if os.getenv("DOUBAO_ISOLATED") == "1":
-            if name == "doubao_launch":
-                if not args.get("isolated"):
-                    raise CDPError("当前要求独立实例，请显式指定 isolated=true")
-            elif not (name == "doubao_task" and args.get("action") == "forget"):
-                instances.verify_instance(port, isolated=True)
+        # CDP verifies the configured owner on every connection, including reconnects.
         return fn(args, cancel)
 
 
@@ -1238,6 +1296,7 @@ def _handle_tool_call(mid, params):
 def _run_tool_call(mid, params):
     name = params.get("name")
     args = params.get("arguments", {})
+    model = ""
     modern = _modern(params)
     cancel = lambda: _is_cancelled(mid)
     started = time.monotonic()
@@ -1251,6 +1310,10 @@ def _run_tool_call(mid, params):
             else:
                 _reply(mid, {"content": [{"type": "text", "text": "未知工具"}], "isError": True})
             return
+        if name in INPUT_SCHEMAS:
+            _validate_args(name, args)
+            if name == "doubao_ask":
+                model = args.get("model", "")
         _log("call " + name)
         reporter = Progress((params.get("_meta") or {}).get("progressToken"))
         _set_progress(reporter)
@@ -1263,14 +1326,14 @@ def _run_tool_call(mid, params):
         _reply(mid, error={"code": -32800, "message": str(e)})
         return name, "cancelled", time.monotonic() - started
     except Exception as e:
-        out = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        out = {"ok": False, "error": _error_text(e)}
     result = {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}],
               "isError": not out.get("ok", True)}
     if modern:
         result.update(_modern_result(structuredContent=out))
     _reply(mid, result)
     return (name, out.get("status", "done") if out.get("ok", True) else "failed",
-            time.monotonic() - started, args.get("model", "") if name == "doubao_ask" else "")
+            time.monotonic() - started, model)
 
 
 MCP_PREFIX = "io.modelcontextprotocol/"
@@ -1324,12 +1387,19 @@ def _dispatch_request(req, pool, cache_pool=None):
             _reply(mid, error={"code": -32602, "message": "Missing MCP request metadata"})
             return
         if not modern:
+            # An invalid version token can be arbitrary input. Echo only date-shaped versions.
+            data = {"supported": [MODERN]}
+            if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", version):
+                data["requested"] = version
             _reply(mid, error={"code": -32022, "message": "Unsupported protocol version",
-                               "data": {"supported": [MODERN], "requested": version}})
+                               "data": data})
             return
     if method == "server/discover":
         _reply(mid, _modern_result(supportedVersions=[MODERN], capabilities={"tools": {}}))
     elif method == "initialize" and not modern:
+        if "protocolVersion" in params and not isinstance(params["protocolVersion"], str):
+            _reply(mid, error={"code": -32602, "message": "protocolVersion 需要 string"})
+            return
         _reply(mid, {"protocolVersion": negotiate_protocol(params.get("protocolVersion")),
                      "capabilities": {"tools": {}}, "serverInfo": INFO})
     elif method == "tools/list":
@@ -1355,7 +1425,7 @@ def serve():
                 continue
             try:
                 req = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 _reply(None, error={"code": -32700, "message": "Parse error"})
                 continue
             if not isinstance(req, dict):
@@ -1364,26 +1434,90 @@ def serve():
             _dispatch_request(req, pool, cache_pool)
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse includes unknown tokens, which can be the user's entire prompt.
+        self.print_usage(sys.stderr)
+        self.exit(2, "命令行选项不正确，请用 --help 检查参数名称和组合\n")
+
+
+def _cli_arguments(options):
+    try:
+        if options.args_file is not None:
+            if not options.args_file.strip():
+                raise _InputError("--args-file 需要非空的文件名")
+            with open(options.args_file, encoding="utf-8-sig") as stream:
+                raw = stream.read()
+        elif options.args == "-":
+            raw = sys.stdin.read().lstrip("\ufeff")
+        else:
+            raw = options.args if options.args is not None else "{}"
+    except (OSError, UnicodeError):
+        raise _InputError("无法读取参数，请检查文件路径、权限和 UTF-8 编码") from None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise _InputError(f"参数需要合法 JSON，请检查第 {exc.lineno} 行第 {exc.colno} 列") from None
+    except (ValueError, RecursionError):
+        raise _InputError("无法解析 JSON，请检查数值长度和嵌套层数") from None
+
+
 def cli():
-    """命令行直接调用，便于调试"""
-    if "--list-tools" in sys.argv:
+    """Console and python -m entry point. With no options, start the stdio server."""
+    parser = _Parser(prog="doubao-client-mcp", description="豆包桌面 MCP 服务", allow_abbrev=False)
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--version", action="version", version=SERVER_VERSION)
+    actions.add_argument("--login", action="store_true",
+                         help="本机专用实例首次登录，打开一个登录窗口，确认后切回独立桌面")
+    actions.add_argument("--stop-background", action="store_true",
+                         help="仅请求空闲的专用后台实例正常退出，不操作主实例")
+    parser.add_argument("--background-desktop", action="store_true",
+                        help="使用 Windows 独立桌面和专用配置，默认端口 9444")
+    actions.add_argument("--list-tools", action="store_true", help="输出工具 JSON Schema")
+    actions.add_argument("--call", metavar="TOOL", help="调用一个工具，返回 JSON")
+    params = parser.add_mutually_exclusive_group()
+    params.add_argument("--args", metavar="JSON", help="JSON 对象，或 - 从标准输入读取 UTF-8 JSON")
+    params.add_argument("--args-file", metavar="FILE", help="从 UTF-8 JSON 文件读取参数")
+    options = parser.parse_args()
+    if options.call is None and (options.args is not None or options.args_file is not None):
+        parser.exit(2, "--args 或 --args-file 需要与 --call 一起使用\n")
+    if options.background_desktop:
+        os.environ["DOUBAO_DESKTOP"] = "background"
+    if options.login or options.stop_background:
+        from . import lifecycle
+        try:
+            out = lifecycle.manage(options.login)
+        except Exception as exc:
+            out = {"ok": False, "error": _error_text(exc)}
+        print(json.dumps(out, ensure_ascii=False, indent=2), flush=True)
+        if not out.get("ok"):
+            raise SystemExit(1)
+        return
+    if options.list_tools:
         print(json.dumps(TOOLS, ensure_ascii=False, indent=2))
         return
-    if "--call" in sys.argv:
-        i = sys.argv.index("--call")
-        name = sys.argv[i + 1]
-        args = {}
-        if "--args" in sys.argv:
-            j = sys.argv.index("--args")
-            args = json.loads(sys.argv[j + 1])
-        fn = DISPATCH.get(name)
-        if not fn:
-            print(f"未知工具: {name}")
-            sys.exit(1)
-        out = _invoke(name, args)
-        print(json.dumps(out, ensure_ascii=False, indent=1))
+    if options.call is None:
+        serve()
         return
-    serve()
+    name = options.call
+    started = time.monotonic()
+    model = ""
+    try:
+        if name not in DISPATCH:
+            raise _InputError("未知工具，请用 --list-tools 查看工具名称")
+        args = _cli_arguments(options)
+        _validate_args(name, args)
+        if name == "doubao_ask":
+            model = args.get("model", "")
+        out = _invoke(name, args)
+    except Exception as exc:
+        out = {"ok": False, "status": "error", "error": _error_text(exc)}
+    print(json.dumps(out, ensure_ascii=False, indent=2), flush=True)
+    if name in DISPATCH:
+        usage.record(name, out.get("status", "done") if out.get("ok", True) else "failed",
+                     time.monotonic() - started, model)
+    if not out.get("ok", True):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

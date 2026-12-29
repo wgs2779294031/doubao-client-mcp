@@ -63,6 +63,7 @@ class Tests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.db = Desktop()
         for guard in [patch.dict(os.environ, DOUBAO_CDP_PORT="9222", DOUBAO_ISOLATED="0",
+                                 DOUBAO_DESKTOP="interactive",
                                  DOUBAO_MCP_USAGE="0", DOUBAO_MCP_SCREENSHOTS="0",
                                  DOUBAO_MCP_LOCK_DIR=tmp.name, DOUBAO_MCP_STATE_DIR=tmp.name),
                       patch.object(srv, "client", return_value=self.db)]:
@@ -124,10 +125,43 @@ class Tests(unittest.TestCase):
         ids = [r["results"][0]["task_id"], job.id]
         cache = srv._invoke("doubao_collect", dict(task_ids=ids, refresh=False))
         self.assertEqual((cache["remaining"], cache["done"]), (0, 1))
-        with patch.dict(os.environ, DOUBAO_ISOLATED="1"), \
+        with patch.dict(os.environ, DOUBAO_ISOLATED="1", DOUBAO_CDP_PORT="9333"), \
+                patch.object(srv, "client", side_effect=AssertionError("unexpected client")), \
                 patch.object(srv.instances, "verify_instance", side_effect=AssertionError("desktop")):
-            out = srv._invoke("doubao_collect", dict(task_ids=[job.id]))
+            cached, fresh = jobs.reserve({}, "cached")
+            self.assertTrue(fresh)
+            cached.update({}, dict(ok=True, status="done", answer="isolated"))
+            out = srv._invoke("doubao_collect", dict(task_ids=[cached.id]))
             self.assertEqual(out["status"], "done")
+            self.assertEqual(out["results"][0]["answer"], "isolated")
+
+    def test_same_port_separate_jobs_and_turns(self):
+        modes = [("interactive", "0"), ("interactive", "1"), ("background", "0")]
+        handles = []
+        for index, (desktop, isolated) in enumerate(modes):
+            with patch.dict(os.environ, DOUBAO_CDP_PORT="9444", DOUBAO_DESKTOP=desktop,
+                            DOUBAO_ISOLATED=isolated):
+                self.assertEqual(jobs.listing()["tasks"], [])
+                self.assertFalse(runtime.load_turn("same"))
+                job, fresh = jobs.reserve({"question": "sample"}, "same-key")
+                self.assertTrue(fresh)
+                job.update({"conversation_id": "same", "confirmed": True},
+                           dict(ok=True, status="running"))
+                handles.append(job.id)
+                runtime.save_turn(dict(conversation_id="same", question_id=str(index)))
+        self.assertEqual(len(set(handles)), len(modes))
+        for index, (desktop, isolated) in enumerate(modes):
+            with patch.dict(os.environ, DOUBAO_CDP_PORT="9444", DOUBAO_DESKTOP=desktop,
+                            DOUBAO_ISOLATED=isolated):
+                local, fresh = jobs.reserve({"question": "sample"}, "same-key")
+                self.assertFalse(fresh)
+                self.assertEqual(local.id, handles[index])
+                self.assertEqual(jobs.active("same").id, handles[index])
+                self.assertEqual(runtime.load_turn("same")["question_id"], str(index))
+                foreign = handles[index - 1]
+                with self.assertRaises(ValueError):
+                    srv._invoke("doubao_task", dict(task_id=foreign))
+                self.assertFalse(jobs.forget(foreign)["forgotten"])
 
     def test_model_selection(self):
         r = srv._invoke("doubao_compare", dict(models=["A", "B"], question="test"))

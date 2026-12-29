@@ -8,11 +8,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -69,6 +71,26 @@ class Offline(unittest.TestCase):
         result = rich.collect_rich(self.db, "convA", "answer-A")
         self.assertEqual(result["source_status"], "links_only")
         self.assertEqual(result["sources"], [dict(link, snippet="")])
+
+    def test_distinguish_search_references_and_citations(self):
+        link = dict(kind="link", url="https://example.invalid/source", title="文档")
+        ref = dict(link, kind="reference", snippet="private", context="private")
+        panel = dict(reported=2, visible=2, opened=1, restored=True)
+        data = dict(media=[], sources=[link, ref, ref], panel=dict(panel, query="private"))
+        self.db.ev.return_value = data
+        result = rich.collect_rich(self.db, "convA", "answer-A", expand=True)
+        self.assertEqual(result["reference_panel"], panel)
+        self.assertEqual(result["source_status"], "references")
+        self.assertEqual(result["sources"], [dict(link, snippet=""), dict(link, kind="reference", snippet="")])
+        self.assertNotIn("private", json.dumps(result))
+        self.assertFalse(self.db.ev.call_args.kwargs["read_only"])
+        data["sources"].append(dict(link, kind="citation", snippet="引文"))
+        data["panel"]["reported"] = True
+        result = rich.collect_rich(self.db, "convA", "answer-A", expand=False)
+        self.assertNotIn("reference_panel", result)
+        self.assertEqual(result["source_status"], "citations")
+        self.assertEqual(result["sources"][-1]["snippet"], "引文")
+        self.assertTrue(self.db.ev.call_args.kwargs["read_only"])
 
     def test_wrapped_sources(self):
         url = "https://link.wtturl.cn/?target="
@@ -201,6 +223,122 @@ class Offline(unittest.TestCase):
             self.save(cancel_check=Mock(side_effect=[False, False, True]))
         self.assertFalse(list(self.dest.iterdir()))
 
+    def test_no_video_link_in_sources(self):
+        sample_url = "https://v42-vdl.doubao.com/asset?signature=test-secret"
+        self.db.ev.return_value = dict(media=[], sources=[
+            dict(kind="link", url="https://link.wtturl.cn/?target=" + sample_url),
+            dict(kind="citation", url="https://docs.invalid", title=sample_url, snippet=sample_url,
+                 context="text " + sample_url)])
+        result = rich.collect_rich(self.db, "convA", "answer-A")
+        self.assertNotIn("test-secret", json.dumps(result))
+        self.assertEqual(len(result["sources"]), 1)
+
+    def test_video_saved_once_without_overwrite(self):
+        video = dict(ITEM, kind="video", source="client_video", media_id="a"*64, _slot=0)
+        data = b"".join(struct.pack(">I", 12) + box + b"data" for box in (b"ftyp", b"moov", b"mdat"))
+        payload = dict(info=video, size=len(data), encoded=base64.b64encode(data).decode(),
+                       expected_ext=".mp4")
+        old = self.dest / "video-1.mp4"
+        old.write_bytes(b"old")
+        self.db.ev.side_effect = [dict(sources=[], media=[video, dict(video, index=2)]), payload]
+        result = self.save()
+        self.assertEqual(self.db.ev.call_count, 2)
+        self.assertFalse(self.db.ev.call_args.kwargs["read_only"])
+        self.assertEqual(result["failures"], [dict(index=2, reason="ambiguous_media")])
+        self.assertEqual(Path(result["artifacts"][0]["path"]).read_bytes(), data)
+        self.assertEqual(old.read_bytes(), b"old")
+        self.db.ev.side_effect = [dict(sources=[], media=[video]), dict(payload, expected_ext=".webm")]
+        self.assertEqual(self.save()["failures"][0]["reason"], "mime_mismatch")
+        self.assertEqual(len(list(self.dest.iterdir())), 2)
+
+    @patch("doubao_client_mcp.rich.time.sleep", return_value=None)
+    def test_preview_slot_changed(self, _sleep):
+        self.db._call = Mock()
+        preview = dict(ITEM, kind="video", source="client_preview", _slot=0,
+                       downloadable=False, unavailable="preview_required")
+        other = dict(ITEM, kind="video", source="client_video", _slot=1, media_id="b"*64)
+        self.db.ev.side_effect = [dict(sources=[], media=[preview]), dict(hover=dict(x=2, y=3)),
+                                  dict(sources=[], media=[other])]
+        self.assertFalse(self.save()["ok"])
+        self.assertEqual(self.db.ev.call_count, 3)
+        self.assertFalse(list(self.dest.iterdir()))
+
+    @unittest.skipUnless(shutil.which("node"), "optional JavaScript runtime")
+    def test_video_stream_in_memory(self):
+        # Evaluate the real extraction script with local DOM stubs. No browser, server or HTTP.
+        fixture = r"""
+        const assert = require('assert').strict;
+        const crypto = require('crypto').webcrypto;
+        const {Blob} = require('buffer');
+        const location = {origin:'chrome://doubao-chat'};
+        const getComputedStyle = () => ({display:'block',visibility:'visible',opacity:'1'});
+        const base = {getClientRects:()=>[1], getAttribute:()=>null, isConnected:true};
+        const root = {...base, matches:()=>true, closest:()=>null,
+          getAttribute:k=>k==='data-message-id'?'answer-A':null,
+          querySelectorAll:s=>s.includes('block-video-')?[block]:s==='img, video'?[video]:[]};
+        const closest = s=>s==='[data-message-id]'?root:s.includes('block-video-')?block:null;
+        const block = {...base, closest, querySelector:()=>({closest})};
+        const valid = 'https://v42-vdl.doubao.com/asset?signature=synthetic';
+        const video = {...base,closest,tagName:'VIDEO',currentSrc:valid,readyState:4,
+          videoWidth:256,videoHeight:128,getBoundingClientRect:()=>({width:256,height:128})};
+        const document = {querySelectorAll:s=>s==='[data-message-id]'?[root]:[video]};
+        class FileReader {
+          async readAsDataURL(blob) {
+            this.result = 'data:;base64,' + Buffer.from(await blob.arrayBuffer()).toString('base64');
+            this.onload();
+          }
+        }
+        let mode = '', calls=0, reads=0, signal;
+        async function fetch(url, opts) {
+          calls++;
+          assert.equal(url,valid);
+          assert.equal(opts.redirect,'error');
+          assert.equal(opts.credentials,'omit');
+          assert.equal(opts.referrerPolicy,'no-referrer');
+          assert.equal(opts.cache,'force-cache');
+          assert.equal(opts.mode,'cors');
+          assert.equal(opts.headers,undefined);
+          signal = opts.signal;
+          const headers = new Map([['content-type','video/mp4']]);
+          if (mode==='large') headers.set('content-length','10');
+          if (mode==='range') headers.set('content-range','bytes 0-3/6');
+          return {ok:true,status:mode==='partial'?206:200, redirected:mode==='redirect',
+            url:mode==='changed'?'https://other.invalid/':url,
+            headers:{get:key=>headers.get(key)??null,has:key=>headers.has(key)},
+            body:{getReader:()=>({read:async()=>({done:++reads>2,value:new Uint8Array(2)})})}};
+        }
+        async function run(args) {return (__SCRIPT__);}
+        (async () => {
+          const args = {id:'answer-A',slot:0,index:1,limit:4,
+            expected:require('crypto').createHash('sha256').update(valid).digest('hex')};
+          for(const src of ['http://v42-vdl.doubao.com/','https://v42-vdl.doubao.com.evil.invalid/',
+                            'https://user'+'@v42-vdl.doubao.com/','https://v42-vdl.doubao.com:444/']) {
+            video.currentSrc = src;
+            assert((await run(args)).error);
+          }
+          video.currentSrc=valid;
+          assert((await run({...args,expected:'different'})).error);
+          assert.equal(calls,0);
+          for(const test of ['large','stream','partial','redirect','range','changed','ok']) {
+            mode=test; reads=0; calls=0;
+            const result=await run({...args,limit:mode==='stream'?3:4});
+            assert.equal(calls,1);
+            assert(signal.aborted);
+            if(mode==='ok') assert.equal(result.expected_ext,'.mp4');
+            else if(['large','stream'].includes(mode)) assert.equal(result.error,'too_large');
+            else assert.equal(result.error,'unavailable');
+            if(!['stream','ok'].includes(mode)) assert.equal(reads,0);
+            assert(!JSON.stringify(result).includes('signature'));
+          }
+        })().catch(e=>{console.error(e);process.exitCode=1});
+        """
+        program = fixture.replace("__SCRIPT__", rich._PAGE.replace("__ARGS__", "args"))
+        env = os.environ.copy()
+        env.pop("NODE_OPTIONS", None)
+        result = subprocess.run([shutil.which("node"), "-"], input=program, encoding="utf-8",
+                                capture_output=True, timeout=15, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
 
 HTML = """
 <!doctype html><meta charset=utf-8>
@@ -308,6 +446,48 @@ class BrowserFixture(unittest.TestCase):
         self.assertEqual(link["title"], "https://www.python.org/")
         self.assertEqual(link["context"], "官网参考 https://www.python.org/")
         self.assertEqual(link["via"], "link.wtturl.cn")
+
+    def test_folded_search_references(self):
+        self.page.evaluate("""() => {
+          const root = document.createElement('section');
+          root.dataset.messageId = 'ref-A';
+          root.dataset.messageRole = 'assistant';
+          root.innerHTML = '<div data-plugin-identifier="block_type:10025 | search_query_result_block.search_type:1">' +
+            '<div data-copy-ignore style="cursor:pointer">搜索 3 个关键词，参考 1 篇资料</div></div>';
+          document.body.appendChild(root);
+          const button = root.querySelector('[data-copy-ignore]');
+          window.toggles = 0;
+          button.onclick = () => {
+            window.toggles++;
+            if (button.nextElementSibling) return button.nextElementSibling.remove();
+            const panel = document.createElement('div');
+            panel.innerHTML = '<a href="https://docs.example.invalid/archive" ' +
+              'data-thinking-box-tool-call="true" data-tool-call-item-id="1"><span>1.</span>Official</a>' +
+              '<a href="/other">Other</a>';
+            button.after(panel);
+          };
+        }""")
+        def read(expand=True):
+            return rich.collect_rich(self.db, "convA", "ref-A", expand=expand)
+        before = list(self.requests)
+        folded = dict(reported=1, visible=0, opened=0, restored=True)
+        self.assertEqual(read(False)["reference_panel"], folded)
+        self.assertEqual(self.page.evaluate("window.toggles"), 0)
+        result = read()
+        self.assertEqual(result["source_status"], "references")
+        self.assertEqual(result["sources"], [dict(kind="reference", title="Official", snippet="",
+                         url="https://docs.example.invalid/archive")])
+        self.assertEqual(result["reference_panel"], dict(folded, opened=1, visible=1))
+        self.assertEqual(read(False)["reference_panel"], folded)
+        self.assertEqual(self.page.evaluate("window.toggles"), 2)
+        self.page.evaluate("document.querySelector('[data-copy-ignore]').click()")
+        self.assertEqual(read()["reference_panel"], dict(folded, visible=1))
+        self.assertEqual(self.page.evaluate("window.toggles"), 3)
+        self.page.evaluate("document.querySelector('[data-copy-ignore]').click()")
+        self.page.evaluate("history.replaceState(null,'','/chat/convB')")
+        self.assertEqual(read()["reference_panel"], folded)
+        self.assertEqual(self.page.evaluate("window.toggles"), 4)
+        self.assertEqual(self.requests, before)
 
     def test_only_the_current_reply_can_name_a_file_on_a_button(self):
         from doubao_client_mcp.cdp_client import DoubaoCDP

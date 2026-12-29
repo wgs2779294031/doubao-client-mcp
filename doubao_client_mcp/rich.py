@@ -14,12 +14,13 @@ from .cdp_client import CDPError, CancelledError
 from .cloud_fetch import save_unique
 
 DEFAULT_MEDIA_BYTES = 32 * 1024 * 1024
+_VIDEO_HOST = re.compile(r"\bv\d+-vdl\.doubao\.com\b", re.I)
 
 
 # Keep the same DOM walk for discovery and delivery. Never accept a caller-supplied
 # URL, expose object URLs, or read image/video elements from another message.
 _PAGE = r"""
-(async ({id, index, limit, expected}) => {
+(async ({id, cid, index, limit, expected, slot, expand}) => {
   const visible = el => {
     if (!el || !el.getClientRects().length) return false;
     for (let e = el; e; e = e.parentElement) {
@@ -55,30 +56,97 @@ _PAGE = r"""
     const hit = [...el.querySelectorAll(selector)].find(own);
     return hit ? clean(hit.innerText, size) : '';
   };
+  // A list consulted during search is different from an inline citation. Never read
+  // search queries, follow links, or expand arbitrary Markdown details/buttons.
+  const blockSelector = '[data-plugin-identifier="block_type:10025 | search_query_result_block.search_type:1"]';
+  const refSelector = 'a[href][data-thinking-box-tool-call="true"][data-tool-call-item-id]';
+  const blocks = [...root.querySelectorAll(blockSelector)].filter(own);
+  const panels = [];
+  const pageURL = location.href;
+  const samePage = () => location.href === pageURL && root.isConnected &&
+      root.getAttribute('data-message-id') === id && location.pathname.replace(/\/$/, '') === '/chat/' + cid;
+  for (const block of blocks) {
+    const buttons = [...block.querySelectorAll('div[data-copy-ignore]')].filter(own);
+    if (buttons.length !== 1) continue;
+    const btn = buttons[0];
+    const label = clean(btn.innerText, 80);
+    const count = /^(?:搜索\s*\d+\s*个关键词[，,]\s*)?参考\s*(\d{1,4})\s*篇资料$/.exec(label);
+    if (!count || !Number(count[1])) continue;
+    const links = () => [...block.querySelectorAll(refSelector)].filter(own);
+    panels.push({block, btn, label, reported:Number(count[1]), links, opened:false});
+  }
   const sources = [];
-  for (const a of root.querySelectorAll('a[href]')) {
-    if (!own(a) || a.closest(ignored)) continue;
-    let url;
-    try { url = new URL(a.href); } catch { continue; }
-    if (!/^https?:$/.test(url.protocol) || url.username || url.password) continue;
-    const card = a.closest(cardSelector);
-    const citation = !!(card && root.contains(card));
-    if (!citation && !a.closest('[data-testid="message_text_content"]')) continue;
-    const title = (citation && read(card,
-        '[data-testid*="title" i], [class*="title" i], h2, h3, h4', 500)) ||
-        clean(a.innerText || a.getAttribute('aria-label'), 500) ||
-        (/^autolink$/i.test(a.title.trim()) ? '' : clean(a.title, 500));
-    const snippet = citation ? read(card,
-      '[data-testid*="snippet" i], [class*="snippet" i], [data-testid*="summary" i], ' +
-      '[class*="description" i], blockquote, p', 2000) : '';
-    const paragraph = a.closest('p,li,blockquote,td,dd,figcaption') ||
-      a.closest('[data-testid="message_text_content"] div[class*="container-"]');
-    const context = paragraph && own(paragraph) ? clean(paragraph.innerText, 1000) : '';
-    sources.push({kind:citation ? 'citation' : 'link', url:url.href, title, snippet,
-                  context:context === clean(a.innerText, 1000) ? '' : context});
+  const panelInfo = {reported:0, visible:0, opened:0, restored:true};
+  try {
+    if (!index && expand && panels.length && samePage() &&
+        ![...document.querySelectorAll('[role=dialog],[aria-modal=true]')].some(visible)) {
+      for (const p of panels) {
+        const b = p.btn;
+        if (p.links().length || !samePage() || !b.isConnected || !own(b) || !p.block.contains(b) ||
+            b.parentElement.childElementCount !== 1 || getComputedStyle(b).cursor !== 'pointer' ||
+            b.closest('a,button,[role=link],[role=button],[contenteditable=true]') ||
+            b.querySelector('a,button,input,[role=link],[role=button]')) continue;
+        b.click();
+        p.opened = true;
+        panelInfo.opened++;
+      }
+      if (panelInfo.opened) {
+        for (let i=0; i<20 && samePage() &&
+            panels.some(p => p.opened && p.links().length < p.reported); i++) {
+          await new Promise(resolve => setTimeout(resolve, 60));
+        }
+        if (!samePage()) return {error:'message_changed'};
+      }
+    }
+    for (const p of panels) {
+      panelInfo.reported += p.reported;
+      panelInfo.visible += p.links().length;
+    }
+    for (const a of root.querySelectorAll('a[href]')) {
+      if (!own(a) || a.closest(ignored)) continue;
+      let url;
+      try { url = new URL(a.href); } catch { continue; }
+      if (!/^https?:$/.test(url.protocol) || url.username || url.password) continue;
+      const block = a.closest(blockSelector);
+      if (block && root.contains(block)) {
+        if (a.matches(refSelector)) {
+          sources.push({kind:'reference', url:url.href,
+            title:clean(a.innerText, 500).replace(/^\d{1,4}[.、]\s*/, ''), snippet:''});
+        }
+        continue;
+      }
+      const card = a.closest(cardSelector);
+      const citation = !!(card && root.contains(card));
+      if (!citation && !a.closest('[data-testid="message_text_content"]')) continue;
+      const title = (citation && read(card,
+          '[data-testid*="title" i], [class*="title" i], h2, h3, h4', 500)) ||
+          clean(a.innerText || a.getAttribute('aria-label'), 500) ||
+          (/^autolink$/i.test(a.title.trim()) ? '' : clean(a.title, 500));
+      const snippet = citation ? read(card,
+        '[data-testid*="snippet" i], [class*="snippet" i], [data-testid*="summary" i], ' +
+        '[class*="description" i], blockquote, p', 2000) : '';
+      const paragraph = a.closest('p,li,blockquote,td,dd,figcaption') ||
+        a.closest('[data-testid="message_text_content"] div[class*="container-"]');
+      const context = paragraph && own(paragraph) ? clean(paragraph.innerText, 1000) : '';
+      sources.push({kind:citation ? 'citation' : 'link', url:url.href, title, snippet,
+                    context:context === clean(a.innerText, 1000) ? '' : context});
+    }
+  } finally {
+    for (const p of panels.filter(p => p.opened)) {
+      const b = p.btn;
+      if (samePage() && b.isConnected && own(b) && p.block.contains(b) &&
+          clean(b.innerText, 80) === p.label && b.nextElementSibling?.querySelector(refSelector) &&
+          !b.closest('a,button,[role=link],[role=button],[contenteditable=true]') &&
+          !b.querySelector('a,button,input,[role=link],[role=button]')) {
+        b.click();
+        await new Promise(resolve => setTimeout(resolve, 150));
+      }
+      if (!samePage() || !b.isConnected || p.links().length || b.nextElementSibling) panelInfo.restored = false;
+    }
   }
 
   const candidates = [];
+  const videoBlocks = [...root.querySelectorAll('[class*="block-video-"]')];
   const counts = new Map();
   for (const el of document.querySelectorAll('img,video')) {
     const src = el.currentSrc;
@@ -103,6 +171,7 @@ _PAGE = r"""
       if (el.matches('[class*="cover-"]') && !videoBlock.querySelector('video') && own(videoBlock)) {
         const info = {index:candidates.length + 1, kind:'video', source:'client_preview',
           downloadable:false, unavailable:'preview_required', width:el.naturalWidth, height:el.naturalHeight,
+          _slot:videoBlocks.indexOf(videoBlock),
           hint:'doubao_media 会尝试在本条消息内加载视频预览，再保存视频'};
         candidates.push({el:videoBlock, info});
       }
@@ -123,15 +192,18 @@ _PAGE = r"""
       source = url.origin === location.origin ? 'same_origin' : 'cross_origin';
     // Only an explicit media save may request the active Doubao video from its
     // displayed download card. No caller URLs, credentials, redirects or cookies.
-    if (!img && videoBlock?.querySelector('[data-testid="edit_image_hover_tag_download_btn"]') &&
+    const button = videoBlock?.querySelector('[data-testid="edit_image_hover_tag_download_btn"]');
+    if (!img && button && videoBlocks.includes(videoBlock) && own(videoBlock) &&
+        button.closest('[data-message-id]') === root &&
         url.protocol === 'https:' && /^v\d+-vdl\.doubao\.com$/.test(url.hostname) &&
         !url.port && !url.username && !url.password && el.readyState >= 2 && !el.error &&
         counts.get(src) === 1 && crypto.subtle) source = 'client_video';
     const network = ['same_origin', 'cross_origin'].includes(source);
     const alt = el.alt || el.title || el.getAttribute('aria-label') || '';
     const info = {index:candidates.length + 1, kind:img ? 'image' : 'video',
-      alt:/https?:\/\//i.test(alt) ? '' : clean(alt, 500),
+      alt:/https?:\/\/|v\d+-vdl\.doubao\.com/i.test(alt) ? '' : clean(alt, 500),
       width, height, source, downloadable:['data','blob','client_video'].includes(source)};
+    if (!img && videoBlock) info._slot = videoBlocks.indexOf(videoBlock);
     if (network && (counts.get(src) !== 1 || (!img && (el.readyState < 2 || el.error)))) {
       info.unavailable = counts.get(src) !== 1 ? 'ambiguous_media' : 'not_loaded';
     }
@@ -158,32 +230,45 @@ _PAGE = r"""
       candidates.push({el, src, info, rect, tile});
     }
   }
-  if (!index) return {sources:sources.filter(s => !counts.has(s.url)),
+  if (!index) return {sources:sources.filter(s => !counts.has(s.url)), panel:panelInfo,
                       media:candidates.map(c => c.info)};
   const chosen = candidates[index - 1];
   if (!chosen) return {error:'media_not_visible'};
   const {el, src, info} = chosen;
+  if (slot !== null && slot !== info._slot) return {error:'media_changed'};
   if (info.unavailable === 'preview_required') {
     const rect = el.getBoundingClientRect();
     const x = Math.round(rect.x + rect.width/2), y = Math.round(rect.y + rect.height/2);
     if (!el.contains(document.elementFromPoint(x,y))) return {error:'preview_obscured'};
     return {hover:{x,y}};
   }
+  if (!limit) return {error:'media_changed'};
   if (!['blob', 'data', 'client_video'].includes(info.source)) return {error:info.source};
   if (info.source === 'client_video' && (!expected || expected !== info.media_id))
     return {error:'media_changed'};
+  const unchanged = () => el.isConnected && el.currentSrc === src && own(el) &&
+    root.getAttribute('data-message-id') === id;
+  if (!unchanged()) return {error:'media_changed'};
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), 30000);
   try {
     const response = await fetch(src, {credentials:'omit', redirect:'error',
       mode:'cors', cache:'force-cache',
       referrerPolicy:'no-referrer', signal:abort.signal});
-    if (!response.ok || !response.body || response.status === 206)
+    if (!response.ok || !response.body || response.status === 206 || response.redirected)
       return {error:'unavailable'};
-    const length = Number(response.headers.get('content-length') || 0);
-    if (info.source === 'client_video' && (response.status !== 200 ||
-        !/^video\/(?:mp4|webm)(?:;|$)/i.test(response.headers.get('content-type') || '')))
-      return {error:'unavailable'};
+    let expected_ext;
+    if (info.source === 'client_video') {
+      const mime = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      if (response.status !== 200 || response.url !== src.split('#')[0] ||
+          response.headers.has('content-range') || !['video/mp4','video/webm'].includes(mime))
+        return {error:'unavailable'};
+      expected_ext = mime === 'video/mp4' ? '.mp4' : '.webm';
+    }
+    const declared = response.headers.get('content-length');
+    const length = Number(declared);
+    if (declared !== null && (!/^\d+$/.test(declared) || !Number.isSafeInteger(length)))
+      return {error:'size_mismatch'};
     if (length > limit) return {error:'too_large'};
     const reader = response.body.getReader();
     let size = 0;
@@ -196,10 +281,9 @@ _PAGE = r"""
       chunks.push(value);
     }
     if (!size) return {error:'empty_media'};
-    if (length && !response.headers.has('content-encoding') && size !== length)
+    if (declared !== null && !response.headers.has('content-encoding') && size !== length)
       return {error:'size_mismatch'};
-    if (!el.isConnected || el.currentSrc !== src || !own(el) ||
-        root.getAttribute('data-message-id') !== id) return {error:'media_changed'};
+    if (!unchanged()) return {error:'media_changed'};
     const blob = new Blob(chunks);
     const encoded = await new Promise((resolve,reject) => {
       const r = new FileReader();
@@ -207,7 +291,8 @@ _PAGE = r"""
       r.onerror = reject;
       r.readAsDataURL(blob);
     });
-    return {info, size, encoded};
+    if (!unchanged()) return {error:'media_changed'};
+    return expected_ext ? {info, size, encoded, expected_ext} : {info, size, encoded};
   } catch (err) {
     return {error:abort.signal.aborted ? 'media_timeout' : 'unavailable'};
   } finally {
@@ -218,15 +303,16 @@ _PAGE = r"""
 """
 
 
-def _read(db, conversation_id, answer_id, index=0, limit=0, expected=None):
+def _read(db, conversation_id, answer_id, index=0, limit=0, expected=None, slot=None, expand=False):
     if not answer_id or not conversation_id:
         return {"error": "missing_message_identity"}
-    args = json.dumps(dict(id=str(answer_id), index=index, limit=limit, expected=expected))
+    args = json.dumps(dict(id=str(answer_id), cid=str(conversation_id), index=index, limit=limit,
+                           expected=expected, slot=slot, expand=expand))
     try:
         if db.current_conversation().get("conversation_id") != conversation_id:
             return {"error": "conversation_changed"}
         result = db.ev(_PAGE.replace("__ARGS__", args), await_p=True,
-                       timeout=40000 if index else 8000, read_only=not index)
+                       timeout=40000 if index else 8000, read_only=not index and not expand)
         if db.current_conversation().get("conversation_id") != conversation_id:
             return {"error": "conversation_changed"}
     except CancelledError:
@@ -269,7 +355,7 @@ def _sources(rows):
     for row in rows:
         kind, url = row.get("kind"), row.get("url", "")
         snippet = row.get("snippet", "") if kind == "citation" else ""
-        if kind not in ("citation", "link") or not isinstance(snippet, str):
+        if kind not in ("citation", "reference", "link") or not isinstance(snippet, str):
             continue
         parsed = _http_url(url)
         if not parsed:
@@ -285,13 +371,19 @@ def _sources(rows):
             if len(targets) != 1 or not _http_url(targets[0]):
                 continue
             url, via = targets[0], {"via": "link.wtturl.cn"}
+        # A wrapped media link can carry a signed query even when not equal to currentSrc.
+        if _VIDEO_HOST.search(url):
+            continue
+        if _VIDEO_HOST.search(snippet):
+            snippet = ""
         if (kind, url, snippet) in seen:
             continue
         seen.add((kind, url, snippet))
         title = row.get("title", "")
-        if not isinstance(title, str) or title.strip().lower() == "autolink":
+        if not isinstance(title, str) or title.strip().lower() == "autolink" or _VIDEO_HOST.search(title):
             title = ""
-        if isinstance(row.get("context"), str) and row["context"].strip():
+        if (kind != "reference" and isinstance(row.get("context"), str) and row["context"].strip()
+                and not _VIDEO_HOST.search(row["context"])):
             via["context"] = row["context"].strip()[:1000]
         yield dict(kind=kind, title=title, url=url, snippet=snippet, **via)
 
@@ -357,8 +449,8 @@ def _cached_resources(db, media):
     return found
 
 
-def _inspect(db, conversation_id, answer_id):
-    result = _read(db, conversation_id, answer_id)
+def _inspect(db, conversation_id, answer_id, expand=False):
+    result = _read(db, conversation_id, answer_id, expand=expand)
     if result.get("error"):
         return dict(rich_status=result["error"], source_status="unavailable",
                     sources=[], media=[]), {}
@@ -366,15 +458,25 @@ def _inspect(db, conversation_id, answer_id):
     handles = _cached_resources(db, media)
     sources = list(_sources(result.get("sources", [])))
     status = ("citations" if any(s["kind"] == "citation" for s in sources)
+              else "references" if any(s["kind"] == "reference" for s in sources)
               else "links_only" if sources else "none_visible")
+    panel = result.get("panel")
+    extra = {}
+    if (isinstance(panel, dict) and type(panel.get("restored")) is bool
+            and all(type(panel.get(k)) is int and panel[k] >= 0 for k in ("reported", "visible", "opened"))
+            and panel["reported"]):
+        extra["reference_panel"] = {k: panel[k] for k in ("reported", "visible", "opened", "restored")}
     return dict(rich_status="ok", source_status=status, sources=sources,
                 retrieved_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                media=media), handles
+                media=media, **extra), handles
 
 
-def collect_rich(db, conversation_id, answer_id):
+def collect_rich(db, conversation_id, answer_id, expand=False):
     """Return only evidence visible at this message, without navigating or saving."""
-    return _inspect(db, conversation_id, answer_id)[0]
+    result, _ = _inspect(db, conversation_id, answer_id, expand=expand)
+    for item in result["media"]:
+        item.pop("_slot", None)
+    return result
 
 
 def _cached_payload(db, cid, aid, item, handle, remaining, check_cancel):
@@ -491,13 +593,18 @@ def _decode(payload, kind, remaining):
 def _preview_video(db, cid, aid, item, check_cancel):
     """Ask the client to mount its inline preview by hovering the verified video tile."""
     n = item["index"]
-    result = _read(db, cid, aid, n)
-    if not result.get("hover"):
+    slot = item.get("_slot")
+    if type(slot) is not int or slot < 0:
+        return None
+    result = _read(db, cid, aid, n, slot=slot)
+    hover = result.get("hover")
+    if not isinstance(hover, dict) or any(type(hover.get(k)) is not int for k in ("x", "y")):
         return None
     if db.current_conversation().get("conversation_id") != cid:
         return None
     check_cancel()
-    db._call("Input.dispatchMouseEvent", {"type": "mouseMoved", **result["hover"]}, timeout=5)
+    db._call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": hover["x"], "y": hover["y"]},
+             timeout=5)
     for _ in range(25):
         check_cancel()
         time.sleep(0.3)
@@ -505,6 +612,8 @@ def _preview_video(db, cid, aid, item, check_cancel):
         if current["rich_status"] != "ok":
             return None
         row = next((m for m in current["media"] if m["index"] == n and m["kind"] == "video"), None)
+        if row and row.get("_slot") != slot:
+            return None
         if row and row.get("downloadable"):
             return row, handles
     return None
@@ -538,6 +647,7 @@ def save_media(db, conversation_id, answer_id, dest="", index=0,
     directory = os.path.abspath(os.path.expanduser(dest or os.path.join(
         "~", "Doubao", "media", conversation_id)))
     remaining = max_bytes
+    attempted = set()
     for item in selected:
         check_cancel()
         number, kind = item["index"], item["kind"]
@@ -549,11 +659,19 @@ def save_media(db, conversation_id, answer_id, dest="", index=0,
             reason = item.get("unavailable", item["source"]) if not item["downloadable"] else "too_large"
             failures.append(dict(index=number, reason=reason))
             continue
+        if item["source"] == "client_video":
+            key = item.get("media_id")
+            if (kind != "video" or not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key)
+                    or key in attempted):
+                failures.append(dict(index=number, reason="ambiguous_media"))
+                continue
+            attempted.add(key)
         if number in handles:
             payload = _cached_payload(db, conversation_id, answer_id, item, handles[number],
                                       remaining, check_cancel)
         else:
-            payload = _read(db, conversation_id, answer_id, number, remaining, item.get("media_id"))
+            payload = _read(db, conversation_id, answer_id, number, remaining,
+                            item.get("media_id"), item.get("_slot"))
         check_cancel()
         if payload.get("error"):
             failures.append(dict(index=number, reason=payload["error"]))

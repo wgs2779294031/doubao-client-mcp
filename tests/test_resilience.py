@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import tempfile
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -67,7 +68,97 @@ def make_db(first_ws, connect_ws=None):
     return db, state
 
 
+class TimedWS(FakeWS):
+    """Use a synthetic clock so a stalled receive never sleeps in the test."""
+    def __init__(self, clock, events, previous=60):
+        super().__init__()
+        self.clock = clock
+        self.events = iter(events)
+        self.timeout = previous
+        self.timeouts = []
+
+    def gettimeout(self):
+        return self.timeout
+
+    def settimeout(self, value):
+        self.timeout = value
+        self.timeouts.append(value)
+
+    def send(self, data):
+        self.clock[0] += 0.25
+        super().send(data)
+
+    def recv(self):
+        delay, event = next(self.events)
+        if delay > self.timeout:
+            self.clock[0] += self.timeout
+            raise WebSocketTimeoutException("time budget exhausted")
+        self.clock[0] += delay
+        if isinstance(event, Exception):
+            raise event
+        return super().recv() if event is None else json.dumps(event)
+
+
+def timed_checks():
+    clock = [0]
+    with patch.object(cc.time, "monotonic", side_effect=lambda: clock[0]), \
+            patch.object(cc.time, "time", side_effect=AssertionError("wall clock")):
+        ws = TimedWS(clock, [(1, {"method": "Page.event"}), (60, None)])
+        db, state = make_db(ws)
+        try:
+            db.ev("1", timeout=2000, read_only=True)
+            error = False
+        except cc.CDPError:
+            error = True
+        case("JS 毫秒与传输层秒分开", json.loads(ws.sent[0])["params"]["timeout"], 2000)
+        case("无关事件不延长截止时间", (error, clock[0], ws.timeouts, state["connects"]),
+             (True, 3, [3, 2.75, 1.75, 60], 0))
+
+        old = TimedWS(clock, [(1, ConnectionResetError("closed"))], previous=None)
+        new = TimedWS(clock, [(0.25, None)], previous=12)
+        db, state = make_db(old, new)
+        case("只读重试返回", db.ev("1", timeout=3000, read_only=True), 7)
+        case("重试共用剩余秒数，分别恢复两个连接", (old.timeouts, new.timeouts, state["connects"]),
+             ([4, 3.75, None], [2.75, 2.5, 12], 1))
+
+        ws = TimedWS(clock, [(1, ConnectionResetError("closed"))])
+        db, state = make_db(ws, FakeWS())
+        connect = db.connect
+        def slow_connect():
+            clock[0] += 3
+            return connect()
+        db.connect = slow_connect
+        try:
+            db.ev("1", timeout=2000, read_only=True)
+        except cc.CDPError:
+            pass
+        case("重连耗尽预算后不再发指令", (state["connects"], db.ws.sent), (1, []))
+
+        for method, exc in (("Input.insertText", ConnectionResetError("closed")),
+                            ("Runtime.evaluate", ConnectionResetError("closed")),
+                            ("DOM.getDocument", TimeoutError("timed out"))):
+            ws = TimedWS(clock, [(0.25, exc)])
+            db, state = make_db(ws, FakeWS())
+            try:
+                db._call(method, timeout=6)
+                error = False
+            except cc.CDPError:
+                error = True
+            case(method + " 失败恢复超时且不重试",
+                 (error, len(ws.sent), ws.timeouts, state["connects"]), (True, 1, [6, 5.75, 60], 0))
+
+    db, _ = make_db(FakeWS())
+    db.ev = Mock(return_value='{"x":1,"y":2}')
+    db._call = Mock()
+    with patch.object(cc.time, "sleep"):
+        db._click_rect("point", timeout=2500)
+    case("点击坐标读取为毫秒，鼠标事件为秒",
+         (db.ev.call_args.kwargs["timeout"], [c.kwargs["timeout"] for c in db._call.call_args_list]),
+         (2500, [2.5, 2.5, 2.5]))
+
+
 def main():
+    timed_checks()
     # 1) Runtime.evaluate 遇到连接已关 → 重连后重试一次，拿到结果
     good = FakeWS(value=7)
     db, st = make_db(FakeWS(send_exc=WebSocketConnectionClosedException(

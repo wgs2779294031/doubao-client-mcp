@@ -19,7 +19,11 @@ sys.addaudithook(_offline)
 
 def main():
     env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8", DOUBAO_E2E="0")
-    env.pop("DOUBAO_TEST_DIR", None)
+    # A developer may have configured the real desktop in this shell. Tests own
+    # their mode, storage and ports, and never opt in to GUI fixtures implicitly.
+    for key in list(env):
+        if key.startswith("DOUBAO_") and key != "DOUBAO_E2E":
+            env.pop(key)
     tests = sorted(p for p in (ROOT / "tests").rglob("test_*.py") if p.name != "test_e2e.py")
     scripts = [ROOT / "audit_selftest.py", ROOT / "audit.py", *tests]
     (ROOT / "build").mkdir(exist_ok=True)

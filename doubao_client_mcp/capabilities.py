@@ -235,7 +235,7 @@ class _Composer:
             for event in ("keyDown", "keyUp"):
                 self.db._call("Input.dispatchKeyEvent", {
                     "type": event, "windowsVirtualKeyCode": 27,
-                    "key": "Escape", "code": "Escape"}, timeout=5000)
+                    "key": "Escape", "code": "Escape"}, timeout=5)
             time.sleep(0.16)
         if self.view()["rows"]:
             raise CDPError("能力菜单未关闭，无法确认输入区状态")
@@ -415,7 +415,7 @@ class _Composer:
             return _result(current, [current])
         if not direct and trigger and not self.levels(view):
             self.db._call("Input.dispatchMouseEvent", {
-                "type": "mouseMoved", "x": trigger["x"], "y": trigger["y"]}, timeout=5000)
+                "type": "mouseMoved", "x": trigger["x"], "y": trigger["y"]}, timeout=5)
             view = self.until(lambda v: any(e["clickable"] for e in self.levels(v)), 1.4)
             if not self.levels(view):
                 self.click(trigger)
