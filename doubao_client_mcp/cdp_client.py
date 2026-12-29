@@ -511,10 +511,19 @@ class DoubaoCDP:
             info["page_url"] = t.get("url")
             self.connect()
             info["title"] = self.ev("document.title")
-            info["has_input"] = bool(self.ev(
-                "document.querySelectorAll('[contenteditable=\"true\"]').length"))
-            body = self.ev("(document.body.innerText||'').slice(0,300)")
-            info["logged_in"] = bool(body) and "登录" not in (body or "")[:150]
+            state = self.ev("""(() => {
+              const input = document.querySelector('[data-testid="chat_input_input"]');
+              const ready = !!(input && input.getBoundingClientRect().width &&
+                               (input.isContentEditable || input.querySelector('[contenteditable="true"]')));
+              const login = [...document.querySelectorAll('button,[role=button]')].some(
+                e => e.offsetWidth && /^(登录|立即登录|登录豆包|扫码登录)$/.test(e.innerText?.trim()));
+              return {ready, login, loading: !document.body || document.readyState === 'loading'
+                      || (!ready && !login && !document.body.innerText?.trim())};
+            })()""", read_only=True)
+            info["has_input"] = bool(state.get("ready"))
+            info["loading"] = bool(state.get("loading"))
+            if not info["loading"] and (state.get("ready") or state.get("login")):
+                info["logged_in"] = not state.get("login")
             try:
                 info["health"] = self.health()
             except Exception as e:
@@ -734,7 +743,7 @@ class DoubaoCDP:
     """
 
     def history(self, conversation_id: str = None, limit: int = 30,
-                max_chars: int = 4000, settle: float = 0.28) -> dict:
+                max_chars: int = 4000, settle: float = 0.28, checkpoint=None) -> dict:
         """导出会话历史正文：用户问了什么、助手答了什么，按时间顺序。
 
         工作模式的助手消息在 DOM 里可能是折叠态（opacity 0 / height 0），
@@ -753,6 +762,9 @@ class DoubaoCDP:
         # 只取最近 N 条时，从底部往上翻就够，别把整段历史都扫一遍
         want_all = not limit or limit <= 0
         if want_all:
+            if checkpoint:
+                checkpoint()
+            self._checked_conversation(cid)
             self.ev(f"(() => {{ const sc = {scroller}; if (sc) sc.scrollTop = 0; return 'ok'; }})()",
                     timeout=6000)
             time.sleep(max(settle, 0.6))
@@ -762,6 +774,8 @@ class DoubaoCDP:
         incomplete = False
         started_at_top = False
         for steps in range(600):
+            if checkpoint:
+                checkpoint()
             self._checked_conversation(cid)
             raw = self.ev(self._MSG_COLLECT_JS, timeout=8000, read_only=True)
             if not raw:
@@ -815,6 +829,9 @@ class DoubaoCDP:
             if done:
                 reached_end = True
                 break
+            if checkpoint:
+                checkpoint()
+            self._checked_conversation(cid)
             step = -0.85 if not want_all else 0.85
             self.ev(f"""(() => {{
               const sc = {scroller};
@@ -823,6 +840,8 @@ class DoubaoCDP:
             }})()""", timeout=6000)
             time.sleep(settle)
 
+        if checkpoint:
+            checkpoint()
         self._checked_conversation(cid)
         # 滚动条放回底部，别把用户晾在中间
         self.ev(f"""(() => {{
@@ -2090,6 +2109,14 @@ class DoubaoCDP:
             try:
                 conv = self._checked_conversation(observed_cid or None)
                 current = conv.get("conversation_id") or ""
+                # 新建页会经历 /chat → /chat/local_… → /chat/<正式 ID>。
+                # 临时页上的气泡尚无稳定 ID，不能把它存成可恢复任务。
+                if sending and not cid and current.startswith("local_"):
+                    self._check_cancel(cancel_check)
+                    if time.time() >= min(deadline, started + 20):
+                        break
+                    time.sleep(0.25)
+                    continue
                 observed_cid = current
                 if cancel_check and cancel_check():
                     if cid and ctx.get("confirmed"):
@@ -2106,7 +2133,8 @@ class DoubaoCDP:
                 after = self._checked_conversation(current or None)
                 if not current and after.get("conversation_id"):
                     # 新建页在本次采样中获得了 ID。丢掉跨页样本，重读完整的一帧。
-                    observed_cid = after["conversation_id"]
+                    next_id = after["conversation_id"]
+                    observed_cid = "" if next_id.startswith("local_") else next_id
                     continue
             except CancelledError:
                 raise
@@ -2223,7 +2251,7 @@ class DoubaoCDP:
         }})()""")
 
     def _compose_and_send(self, question: str) -> None:
-        """等输入框就绪 → 清空 → 聚焦塞字（没落地就重塞）→ 派发 input → 回车。
+        """等空输入框就绪 → 聚焦输入 → 核对正文 → 只派发一次发送动作。
 
         新建页刚跳过来时 tiptap 编辑器还没挂载，这时候 insertText 会直接丢掉，
         所以塞完必须回读一次，空了就再塞。
@@ -2237,10 +2265,10 @@ class DoubaoCDP:
         if not ready:
             raise CDPError("输入框一直没出现")
 
-        # 上一次失败可能把字留在框里，不先清会和这次拼在一起
+        # 用户草稿和上次未发送的文字都留在原处，避免拼接或覆盖。
         self._check_cancel(self._send_cancel)
         self._checked_conversation(self._sending_to)
-        self._clear_input()
+        self._require_empty_input()
 
         got = 0
         for _ in range(3):
@@ -2310,7 +2338,24 @@ class DoubaoCDP:
         if not draft or turn.fingerprint(draft) != turn.fingerprint(question):
             raise CDPError("回车前输入框内容或焦点已变化，已停止发送")
         self._enter_attempted = True
-        for t in ("keyDown", "char", "keyUp"):
+        # 新版输入框有独立发送按钮，避免 Enter 后的 char 事件把正文带回新草稿。
+        action = self.ev("""(() => {
+          const box = document.querySelector('[data-testid=chat_input]');
+          const button = box?.querySelector('[data-testid=chat_input_send_button]');
+          if (!button) return 'absent';
+          if (!button.offsetWidth || button.disabled || button.getAttribute('aria-disabled') === 'true')
+            return 'disabled';
+          button.click();
+          return 'clicked';
+        })()""")
+        if action == "clicked":
+            return
+        if action == "disabled":
+            self._enter_attempted = False
+            raise CDPError("发送按钮不可用，未发送，已保留输入内容")
+        if action != "absent":
+            raise SendUnknown("未获得发送按钮状态，请核对会话，勿重复发送", self._sending_to)
+        for t in ("keyDown", "keyUp"):
             self._call("Input.dispatchKeyEvent", {
                 "type": t,
                 "windowsVirtualKeyCode": 13,
@@ -2322,25 +2367,15 @@ class DoubaoCDP:
             })
             time.sleep(0.12)
 
-    def _clear_input(self) -> None:
-        """把输入框清空：先全选再退格"""
-        self.ev(f"""(() => {{
-          const el = {self._INPUT_SEL};
-          if (!el) return 'no-el';
-          el.focus();
-          const sel = window.getSelection();
-          const r = document.createRange();
-          r.selectNodeContents(el);
-          sel.removeAllRanges(); sel.addRange(r);
-          return 'ok';
-        }})()""")
-        time.sleep(0.3)
-        for t in ("keyDown", "keyUp"):
-            self._call("Input.dispatchKeyEvent", {
-                "type": t, "windowsVirtualKeyCode": 8,
-                "key": "Backspace", "code": "Backspace"}, timeout=6000)
-            time.sleep(0.1)
-        time.sleep(0.5)
+    def _require_empty_input(self):
+        safe = self.ev("""(() => {
+          const box = document.querySelector('[data-testid=chat_input_input]');
+          const el = box?.querySelector('[contenteditable=true]') || box;
+          return !!el && !(el.innerText || '').trim() &&
+                 !el.querySelector('.node-mention,img:not(.ProseMirror-separator),video,[data-attachment-id]');
+        })()""", read_only=True)
+        if not safe:
+            raise CDPError("输入框中已有草稿或尚未就绪，已保留原内容并停止发送")
 
     def ask(self, question: str, timeout: int = 300,
             wait_settle: int = 6, conversation_id: str = None,
@@ -2380,6 +2415,7 @@ class DoubaoCDP:
 
         cid = self._checked_conversation(conversation_id or None).get("conversation_id") or ""
 
+        self._require_empty_input()
         # 这几项都是新建页上的胶囊，顺序有讲究：项目会改工作目录，
         # 环境可能换一台机器，权限跟着环境走，模型最后按当前环境再挑。
         if project and not conversation_id:

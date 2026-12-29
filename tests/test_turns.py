@@ -176,6 +176,43 @@ class Turns(unittest.TestCase):
         self.assertEqual(db.ask("继续", timeout=10), "回复")
         self.assertEqual(db.turn_context["conversation_id"], "newA")
 
+    def test_local_id_before_server_confirmation_is_not_persisted(self):
+        db = self.db
+        db.rows, db.page = [], ""
+        snapshots = []
+        db.on_turn_update = lambda: snapshots.append(db.turn_context.get("conversation_id"))
+        def frame():
+            provisional = self.clock.now < 1001
+            db.page = "local_pending" if provisional else "realA"
+            db.rows = [user("" if provisional else "remote"), assistant("answer")]
+            return {"conversation_id": db.page}
+        db.on_send = lambda: setattr(db, "current_conversation", frame)
+        with self.assertRaises(cc.StillRunning):
+            db.ask("继续", timeout=0)
+        self.assertEqual(db.turn_context["conversation_id"], "realA")
+        self.assertEqual(db.turn_context["question_id"], "remote")
+        self.assertNotIn("local_pending", snapshots)
+        self.assertEqual(db.sent, ["继续"])
+
+    def test_unconfirmed_local_id_does_not_leak_as_a_task(self):
+        db = self.db
+        db.page, db.rows = "", []
+        def sent():
+            db.page = "local_unconfirmed"
+            db.rows.append(user(""))
+        db.on_send = sent
+        with self.assertRaises(cc.SendUnknown):
+            db.ask("继续", timeout=0)
+        self.assertEqual(db.sent, ["继续"])
+        self.assertFalse(db.turn_context.get("confirmed"))
+
+    def test_history_checkpoint_interrupts_before_scrolling(self):
+        db = self.db
+        db.ev = Mock()
+        with self.assertRaises(cc.CancelledError):
+            db.history(limit=0, checkpoint=Mock(side_effect=cc.CancelledError("stop")))
+        db.ev.assert_not_called()
+
     def test_page_switch_during_poll_is_rejected(self):
         db = self.db
         def switched():
@@ -278,6 +315,8 @@ class Turns(unittest.TestCase):
         def evaluate(expr, **kwargs):
             if "contains(document.activeElement)" in expr:
                 return draft
+            if "chat_input_send_button" in expr:
+                return "absent"
             if "InputEvent" in expr:
                 return "ok:2"
             return True
@@ -294,7 +333,27 @@ class Turns(unittest.TestCase):
         db = self._mock_composer()
         self.assertEqual(db.ask("继续", timeout=10), "新答")
         self.assertEqual([c.args[0] for c in db._call.call_args_list],
-                         ["Input.insertText"] + ["Input.dispatchKeyEvent"] * 3)
+                         ["Input.insertText"] + ["Input.dispatchKeyEvent"] * 2)
+
+    def test_existing_draft_blocks_input(self):
+        db = self._mock_composer()
+        db.ev = Mock(return_value=False)
+        with self.assertRaisesRegex(cc.CDPError, "草稿"):
+            db.ask("继续", timeout=10)
+        db._call.assert_not_called()
+        db._clear_input.assert_not_called()
+
+    def test_send_button_never_falls_through_to_enter(self):
+        db = self._mock_composer()
+        evaluate = db.ev
+        def button(expr, **kw):
+            if "chat_input_send_button" in expr:
+                db.rows.extend([user("q2"), assistant("a2", "按钮发送")])
+                return "clicked"
+            return evaluate(expr, **kw)
+        db.ev = button
+        self.assertEqual(db.ask("继续", timeout=10), "按钮发送")
+        self.assertEqual(db._call.call_count, 1)
 
     def test_enter_ack_lost_is_send_unknown(self):
         db = self._mock_composer(fail_enter=True)

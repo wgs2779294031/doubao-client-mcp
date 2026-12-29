@@ -155,7 +155,8 @@ def launch(port=None, isolated=False, executable=None, cancel=None):
                     message += "。独立配置首次使用需自行登录"
                 if port != port_number():
                     message += f"。当前 MCP 未切换，请设置 DOUBAO_CDP_PORT={port} 后重启 MCP"
-                return {"ok": True, "started": started, "port": port, "isolated": isolated,
+                message += "。调试端口已就绪，发送前请用 doubao_status 确认 usable"
+                return {"ok": True, "cdp_ready": True, "started": started, "port": port, "isolated": isolated,
                         "pid": pid, "msg": message}
             time.sleep(0.5)
             checkpoint()

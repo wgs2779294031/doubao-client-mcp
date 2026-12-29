@@ -787,7 +787,9 @@ def tool_doubao_status() -> dict:
     health = st.get("health") or {}
     missing = health.get("missing_required") or []
     warnings = []
-    if st.get("cdp_alive") and not st.get("error") and health and not health.get("error"):
+    if st.get("loading"):
+        warnings.append("调试端口已接通，聊天界面仍在加载，请稍后再检查")
+    elif st.get("cdp_alive") and not st.get("error") and health and not health.get("error"):
         if missing:
             warnings.append("关键界面节点缺失：%s。客户端可能刚改版，或页面还没加载好"
                             % "、".join(missing))
@@ -800,7 +802,8 @@ def tool_doubao_status() -> dict:
     st["warnings"] = warnings
     # 关键节点缺失（改版或没加载完）时不算可用，别让调用方白跑一趟
     st["usable"] = bool(st.get("cdp_alive") and st.get("has_input")
-                        and st.get("logged_in") and not missing)
+                        and st.get("logged_in") and st["selectors_ok"] and not st.get("error")
+                        and not st.get("loading") and not health.get("dialog") and not health.get("options_panel"))
     st["server_version"] = SERVER_VERSION
     return st
 

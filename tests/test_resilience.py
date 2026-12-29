@@ -249,7 +249,7 @@ def main():
         st = srv.tool_doubao_status()
         case("status 弹窗警告",
              (st.get("usable"), any("弹窗" in w for w in st.get("warnings") or [])),
-             (True, True))
+             (False, True))
     finally:
         srv.DoubaoCDP = real_db
         srv._shot_note = real_shot
