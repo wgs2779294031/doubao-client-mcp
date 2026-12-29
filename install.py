@@ -77,9 +77,8 @@ def check_deps():
 
 def check_client():
     step(3, "查找豆包客户端")
-    sys.path.insert(0, HERE)
     try:
-        from cdp_client import CLIENT_EXE, _CANDIDATES
+        from doubao_client_mcp.cdp_client import _CANDIDATES
     except Exception as e:
         fail(f"导入 cdp_client 失败: {e}")
         return None
@@ -93,7 +92,7 @@ def check_client():
     print("    已尝试以下位置:")
     for p in _CANDIDATES:
         print(f"      {p}")
-    print("    请先安装豆包桌面客户端，或手动修改 cdp_client.py 里的 _CANDIDATES")
+    print("    请先安装豆包桌面客户端，或手动修改 doubao_client_mcp/cdp_client.py 里的 _CANDIDATES")
     return None
 
 
@@ -109,18 +108,22 @@ def write_mcp(path_python=None):
             }
         }
     }
-    with open(TARGET_MCP, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    try:
+        with open(TARGET_MCP, "x", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except FileExistsError:
+        warn(f"已保留已有配置: {TARGET_MCP}，请核对 Python 和 server.py 路径")
+        return False
     ok(f"已写入: {TARGET_MCP}")
     print(f"    内容:")
     print(json.dumps(cfg, ensure_ascii=False, indent=6))
+    return True
 
 
 def check_cdp():
     step(5, "检查 CDP 连接")
-    sys.path.insert(0, HERE)
     try:
-        from cdp_client import DoubaoCDP
+        from doubao_client_mcp.cdp_client import DoubaoCDP
     except Exception as e:
         fail(f"导入失败: {e}")
         return False
@@ -143,7 +146,7 @@ def check_cdp():
     print("      --remote-debugging-port=9222")
     print("      （不需要 --remote-allow-origins=*，连接已 suppress_origin，见 README）")
     print("\n    方式 B：命令行启动")
-    from cdp_client import CLIENT_EXE
+    from doubao_client_mcp.cdp_client import CLIENT_EXE
     print(f'      "{CLIENT_EXE}" --remote-debugging-port=9222')
     print("\n    注意：如果豆包已在运行，必须先完全退出再启动。")
     return False
@@ -160,13 +163,13 @@ def main():
         sys.exit(1)
 
     client = check_client()
-    write_mcp()
+    created = write_mcp()
 
     cdp_ok = check_cdp()
 
     print("\n" + "=" * 60)
     if client and cdp_ok:
-        print("全部就绪")
+        print("全部就绪" if created else "客户端就绪，已有 MCP 配置请自行核对")
         print("=" * 60)
         print("\n试一下：")
         sample = json.dumps({"question": "你好"}, ensure_ascii=False)

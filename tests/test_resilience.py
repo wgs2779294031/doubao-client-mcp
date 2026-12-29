@@ -72,7 +72,7 @@ def main():
     good = FakeWS(value=7)
     db, st = make_db(FakeWS(send_exc=WebSocketConnectionClosedException(
         "socket is already closed")), connect_ws=good)
-    case("掉线自动重连并重试", (db.ev("1+1"), st["connects"], len(good.sent)),
+    case("掉线自动重连并重试", (db.ev("1+1", read_only=True), st["connects"], len(good.sent)),
          (7, 1, 1))
     case("重连前旧连接被关掉", db.ws is good, True)
 
@@ -80,7 +80,7 @@ def main():
     db2, st2 = make_db(FakeWS(send_exc=ConnectionResetError("reset")),
                        connect_ws=FakeWS(send_exc=ConnectionResetError("reset")))
     try:
-        db2.ev("1+1")
+        db2.ev("1+1", read_only=True)
         err = ""
     except cc.CDPError as e:
         err = str(e)
@@ -100,7 +100,7 @@ def main():
     db4, st4 = make_db(FakeWS(recv_exc=WebSocketTimeoutException(
         "Connection timed out")))
     try:
-        db4.ev("1+1")
+        db4.ev("1+1", read_only=True)
         err4 = ""
     except cc.CDPError as e:
         err4 = str(e)

@@ -9,17 +9,6 @@
   - 保留本地文件读取能力（这是客户端独有优势）
   - 无第三方 MCP 依赖，手写 JSON-RPC over stdio，零安装成本
 
-工具清单：
-  doubao_ask(question, timeout, conversation_id)  提问（可指定会话继续聊）
-  doubao_ask_file(question, path)        带本地路径提问（豆包自己去读文件）
-  doubao_cloud_get(conversation_id, path) 取回云电脑会话里的产物文件（base64 贴回正文）
-  doubao_conversations(limit, keyword)   列出侧边栏会话（拿 conversation_id）
-  doubao_conversation()                  当前正在哪个会话
-  doubao_models()                        列出可选模型
-  doubao_wait(conversation_id, timeout)  等一个还在跑的任务收尾
-  doubao_status()                        检查可用性
-  doubao_launch()                        启动客户端（带 CDP 端口）
-
 用法：
   python server.py              # 启动 MCP stdio 服务
   python server.py --list-tools # 列出工具 schema
@@ -36,25 +25,22 @@ from concurrent.futures import ThreadPoolExecutor
 
 # stdio 必须固定 UTF-8：Windows 上按区域设置可能退化成 GBK，
 # 豆包的回复里带 emoji 或生僻符号时会直接 UnicodeEncodeError。
-for _stream in (sys.stdout, sys.stderr):
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
     try:
         _stream.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
 
 from .cdp_client import (DoubaoCDP, CDPError, CancelledError, StillRunning,
-                         NeedsChoice, BlockedDialog, DEFAULT_CDP_PORT, CLIENT_EXE,
+                         NeedsChoice, SendUnknown, BlockedDialog, DEFAULT_CDP_PORT, CLIENT_EXE,
                          cloud_workdir)
-from .cloud_fetch import (CloudFetchError, MAX_BYTES, list_prompt, meta_prompt,
-                          chunk_prompt, extract_b64_answer, decode_b64, parse_meta,
-                          parse_list_output, looks_not_found, resolve_cloud_path,
-                          local_save_path, plan_chunks, expected_chars)
+from . import __version__ as SERVER_VERSION
+from .cloud_fetch import CloudFetchError
+from .cloud_transfer import transfer
+from .runtime import load_turn, save_turn, window_lock, port_number
 
-SERVER_VERSION = "1.15.0"
-
-# 本服务真实支持的协议版本，从新到旧。握手时：客户端报的版本在表里就回它，
-# 不在表里就回我们的最高版本，由客户端决定要不要继续——不能把客户端的版本原样抄回去。
-SUPPORTED_PROTOCOLS = ["2026-07-28", "2025-11-25", "2025-06-18", "2024-11-05"]
+# Only legacy versions use initialize. Modern requests negotiate per request.
+SUPPORTED_PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 LATEST_PROTOCOL = SUPPORTED_PROTOCOLS[0]
 
 
@@ -99,7 +85,7 @@ TOOLS = [
                     "type": "string",
                     "description": (
                         "可选。目标会话 ID（形如 384xxxxxxxxxxxxxx）。"
-                        "给了会先切换到该会话再提问；不传就发在当前会话。"
+                        "给了会先切换到该会话再提问；不传则新建会话。"
                         "ID 可从 doubao_conversations 或上一次 doubao_ask 的返回值里拿。"
                     )
                 },
@@ -176,9 +162,9 @@ TOOLS = [
             "让豆包读取指定的本地文件或目录后回答问题。"
             "豆包运行在本机，可以直接访问文件系统——"
             "传一个路径给它，它会自己去读。"
-            "支持目录（会列出并逐个分析）和单个文件。"
+            "支持目录和文件，默认新建本地工作任务，也可指定已有会话。"
             "读目录/分析图片实测 3–5 分钟，接入方仍需放宽单次请求超时；"
-            "但这期间其他工具调用不再被堵住，也可以用取消通知中止等待。"
+            "独占窗口期间，其他界面请求排队，可用取消通知中止等待。"
         ),
         "inputSchema": {
             "type": "object",
@@ -427,22 +413,115 @@ TOOLS = [
     },
 ]
 
+_SCHEMAS = {t["name"]: t["inputSchema"]["properties"] for t in TOOLS}
+_CID = {"type": "string", "description": "指定目标会话 ID"}
+_SCHEMAS["doubao_ask_file"]["conversation_id"] = _CID
+_SCHEMAS["doubao_choose"].update(conversation_id=_CID, panel_id={
+    "type": "string", "description": "上一轮返回的题目标识，防止误选另一道题"})
 
-# ─────────────────────────── 工具实现 ───────────────────────────
+def client():
+    port = port_number()
+    return DoubaoCDP() if port == DEFAULT_CDP_PORT else DoubaoCDP(port=port)
+
 
 def _shot_note() -> dict:
-    """出错时顺手抓一张现场截图，返回 {"screenshot": 路径}；抓不到就返回 {}。
-
-    失败原因很多时候光看 error 文案看不出来（比如页面卡在某个动画、
-    输入框被别的浮层盖住），有张图能省掉一轮来回问。
-    截图默认落在系统临时目录 doubao-mcp-shots/ 下，可用环境变量
-    DOUBAO_MCP_SHOT_DIR 改位置。
-    """
+    """Screenshots are opt-in. A report may contain another private conversation."""
+    if os.getenv("DOUBAO_MCP_SCREENSHOTS", "").lower() not in {"1", "true", "yes"}:
+        return {}
     try:
-        with DoubaoCDP() as db:
+        with client() as db:
             return {"screenshot": db.screenshot()}
     except Exception:
         return {}
+
+
+def _progress(state):
+    prog = _current_progress()
+    if prog:
+        msg = state.get("timer") or state.get("phase") or "正在等待豆包处理"
+        prog.update(message=msg)
+
+
+def _panel_id(panel):
+    fields = [panel.get(k) for k in ("question", "step", "multi", "choices")]
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode("utf8")).hexdigest()[:24]
+
+
+def _pending(exc, cid=""):
+    cid = getattr(exc, "conversation_id", "") or cid
+    if isinstance(exc, StillRunning):
+        return dict(ok=True, status="running", progress=exc.progress,
+                    artifacts=exc.artifacts, partial_answer=exc.answer,
+                    conversation_id=cid, hint="用 doubao_wait 续等，无需重发")
+    if isinstance(exc, NeedsChoice):
+        panel = dict(question=exc.question, choices=exc.choices, step=exc.step, multi=exc.multi)
+        return dict(ok=True, status="awaiting_choice", conversation_id=cid,
+                    panel_id=_panel_id(panel), **panel,
+                    hint="用 doubao_choose 回答，传入本次的会话 ID 和 panel_id")
+    if isinstance(exc, BlockedDialog):
+        return dict(ok=True, status="blocked", dialog=exc.dialog,
+                    conversation_id=cid, hint="请在客户端处理对话框，然后续等")
+    if isinstance(exc, SendUnknown):
+        return dict(ok=False, status="send_unknown", conversation_id=cid,
+                    error=str(exc), hint="请先核对本轮记录，避免重复发送")
+    return dict(ok=False, status="error", error=str(exc), conversation_id=cid, **_shot_note())
+
+
+def _turn(operation, cid="", restore=False, resume=False):
+    """Share one lifecycle for ask, wait and choose, including recovery metadata."""
+    try:
+        with client() as db:
+            previous = (db.current_conversation().get("conversation_id") if restore else "")
+            if resume and not cid:
+                cid = db.current_conversation().get("conversation_id") or ""
+            ctx = load_turn(cid) if resume else {}
+            if cid:
+                ctx["conversation_id"] = cid
+            db.turn_context = ctx
+            db.on_turn_update = lambda: save_turn(db.turn_context)
+            try:
+                try:
+                    result = operation(db, cid)
+                    conv = db.current_conversation()
+                    target = db.turn_context.get("conversation_id") or cid
+                    current = conv.get("conversation_id")
+                    if target and target != current:
+                        raise CDPError("窗口会话已经改变，请重新定位原会话")
+                    result.setdefault("conversation_id", current)
+                    result.setdefault("conversation_title", conv.get("title"))
+                    result.setdefault("ok", True)
+                    result.setdefault("status", "done")
+                except CancelledError:
+                    raise
+                except (StillRunning, NeedsChoice, BlockedDialog, SendUnknown) as exc:
+                    result = _pending(exc, db.turn_context.get("conversation_id") or cid)
+                context = db.turn_context
+                cid = result.get("conversation_id") or context.get("conversation_id") or cid
+                result["conversation_id"] = cid
+                if cid:
+                    context["conversation_id"] = cid
+                if result.get("panel_id"):
+                    context["panel_id"] = result["panel_id"]
+                if getattr(db, "artifact_candidates", None):
+                    result["artifact_candidates"] = db.artifact_candidates
+                arts = result.get("artifacts") or []
+                dirs = {os.path.dirname(a["path"]) for a in arts}
+                result["artifact_dir"] = dirs.pop() if len(dirs) == 1 else None
+                save_turn(context, done=result["status"] == "done")
+                return result
+            finally:
+                if previous:
+                    try:
+                        active = db.current_conversation().get("conversation_id")
+                        expected = db.turn_context.get("conversation_id") or cid
+                        if active == expected and active != previous:
+                            db.open_conversation(previous)
+                    except CDPError:
+                        pass
+    except CancelledError:
+        raise
+    except Exception as exc:
+        return _pending(exc, cid)
 
 
 def tool_doubao_ask(question: str, timeout: int = 300,
@@ -450,243 +529,71 @@ def tool_doubao_ask(question: str, timeout: int = 300,
                     mode: str = "work", model: str = "", files=None,
                     env: str = "", permission: str = "", project: str = "",
                     restore: bool = False) -> dict:
-    prog = _current_progress()
-
-    def on_progress(state):
-        if prog:
-            msg = (state or {}).get("timer") or (state or {}).get("phase") or ""
-            if not msg:
-                msg = "已等 %d 秒，豆包仍在处理" % int(time.time() - prog.started)
-            prog.update(message=msg)
-    try:
-        with DoubaoCDP() as db:
-            prev = ""
-            if restore and not conversation_id:
-                try:
-                    prev = (db.current_conversation() or {}).get("conversation_id") or ""
-                except Exception:
-                    prev = ""
-            # 先把「我收到了」发出去，别让调用方干等 2 分钟一点动静都没有
-            if prog:
-                prog.update(0, "已收到，正在往豆包输入框里发")
-            try:
-                ans = db.ask(question, timeout=timeout,
-                             conversation_id=(conversation_id or None),
-                             cancel_check=cancel,
-                             mode=(None if conversation_id else mode),
-                             model=(model or None),
-                             files=files or None,
-                             env=(env or None),
-                             permission=(permission or None),
-                             project=(project or None),
-                             on_progress=on_progress)
-                conv = db.current_conversation()
-                arts = getattr(db, "last_artifacts", []) or []
-                atts = getattr(db, "last_attachments", None)
-                env_now = getattr(db, "last_env", None)
-                perm_now = getattr(db, "last_permission", None)
-                proj_now = getattr(db, "last_project", None)
-            finally:
-                # 任务跑完把窗口还给用户，别把人晾在新会话说
-                if prev:
-                    try:
-                        db.open_conversation(prev)
-                    except Exception:
-                        pass
-        dirs = {os.path.dirname(a["path"]) for a in arts}
-        env_text = (env_now or {}).get("env") if isinstance(env_now, dict) else (env_now or "")
-        cloud = "云电脑" in (env_text or "")
-        cwd = cloud_workdir(conv.get("conversation_id") or "") if cloud else ""
-        note = None
-        if cloud and not arts:
-            note = ("云电脑环境：本工具只回传本地文件，云端产物在 %s；"
-                    "用 doubao_cloud_get(conversation_id=..., path=...) 取回"
-                    "（不传 path 会先列出云端目录里的文件）" % (cwd or "云端工作目录"))
-        elif not ans and arts:
-            note = "工作模式这轮没有聊天正文，结果就在 artifacts 里"
-        elif not ans and not arts:
-            note = "没取到正文，也没发现新文件；可以 doubao_wait 再看一眼"
-        return {
-            "ok": True,
-            "status": "done",
-            "answer": ans,
-            "note": note,
-            "mode": mode if not conversation_id else None,
-            "model": model or None,
-            "env": env_now,
-            "permission": perm_now,
-            "project": proj_now,
-            "attachments": atts,
-            "conversation_id": conv.get("conversation_id"),
-            "conversation_title": conv.get("title"),
-            "artifacts": arts,
-            "artifact_dir": dirs.pop() if len(dirs) == 1 else None,
-            "cloud_workdir": cwd or None,
-        }
-    except CancelledError:
-        raise
-    except NeedsChoice as e:
-        # 它反问澄清了：把选项原样交出去，让调用方（或用户）决定，不替它猜
-        return {
-            "ok": False,
-            "status": "awaiting_choice",
-            "error": str(e),
-            "question": e.question,
-            "choices": e.choices,
-            "multi": e.multi,
-            "step": e.step,
-            "conversation_id": e.conversation_id,
-            "hint": ("这是多选题，choice 用逗号分隔，如 \"1,3\"；"
-                     "用 doubao_choose 选，任务会接着跑" if e.multi else
-                     "用 doubao_choose(choice=序号或标题) 选一个，任务会接着跑"),
-        }
-    except BlockedDialog as e:
-        # 界面上有弹窗挡着：别让调用方以为还在跑，直接把弹窗内容交回去
-        return {
-            "ok": False,
-            "status": "blocked",
-            "error": str(e),
-            "dialog": e.dialog,
-            "conversation_id": e.conversation_id,
-            "hint": "豆包界面上弹了对话框，没人点掉任务就没法继续。"
-                    "去客户端窗口把它处理掉，再 doubao_wait(conversation_id=...) 接着等",
-        }
-    except StillRunning as e:
-        # 工作模式跑长任务是常态，超时不该是「失败」：
-        # 把进度、已落盘产物、会话 ID 都交出去，让调用方接着等
-        return {
-            "ok": False,
-            "status": "running",
-            "error": str(e),
-            "progress": e.progress,
-            "artifacts": e.artifacts,
-            "artifact_dir": (os.path.dirname(e.artifacts[0]["path"])
-                             if e.artifacts else None),
-            "conversation_id": e.conversation_id,
-            "partial_answer": e.answer,
-            "hint": "任务还在跑。用 doubao_wait(conversation_id=...) 接着等，"
-                    "或把 timeout 调大重发（重发会在同一会话里再问一遍，慎用）",
-        }
-    except CDPError as e:
-        return {"ok": False, "error": str(e), "hint": _hint(), **_shot_note()}
-    except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint(), **_shot_note()}
+    if not question.strip():
+        return {"ok": False, "error": "请填写问题"}
+    def ask(db, cid):
+        _progress({"phase": "正在发送"})
+        answer = db.ask(question, timeout=timeout, conversation_id=cid or None,
+                        cancel_check=cancel, mode=None if cid else mode,
+                        model=model or None, files=files or None, env=env or None,
+                        permission=permission or None, project=project or None,
+                        on_progress=_progress)
+        arts = getattr(db, "last_artifacts", None) or []
+        env_now = getattr(db, "last_env", None)
+        env_text = env_now.get("env") if isinstance(env_now, dict) else env_now
+        cloud = "云电脑" in (env_text or "") or (not cid and env == "cloud")
+        workdir = cloud_workdir(db.turn_context.get("conversation_id") or "") if cloud else None
+        note = ("可用 doubao_cloud_get 取回云电脑产物" if cloud else
+                "本轮结果在 artifacts 中" if arts and not answer else None)
+        return dict(answer=answer, artifacts=arts, note=note, mode=mode if not cid else None,
+                    model=model or None, env=env_now, cloud_workdir=workdir,
+                    attachments=getattr(db, "last_attachments", None),
+                    permission=getattr(db, "last_permission", None),
+                    project=getattr(db, "last_project", None))
+    return _turn(ask, conversation_id, restore)
 
 
-def tool_doubao_wait(conversation_id: str = "", timeout: int = 600) -> dict:
-    prog = _current_progress()
-
-    def on_progress(state):
-        if prog:
-            msg = (state or {}).get("timer") or (state or {}).get("phase") or ""
-            if not msg:
-                msg = "已等 %d 秒，豆包仍在处理" % int(time.time() - prog.started)
-            prog.update(message=msg)
-    try:
-        with DoubaoCDP() as db:
-            res = db.wait_for_answer(
-                conversation_id=(conversation_id or None), timeout=timeout,
-                on_progress=on_progress)
-        return {"ok": True, **res}
-    except CancelledError:
-        raise
-    except NeedsChoice as e:
-        # wait 途中任务开始反问：别继续等到超时，把选项交回去让人选
-        return {
-            "ok": False,
-            "status": "awaiting_choice",
-            "error": str(e),
-            "question": e.question,
-            "choices": e.choices,
-            "multi": e.multi,
-            "step": e.step,
-            "conversation_id": e.conversation_id or conversation_id,
-            "hint": ("这是多选题，choice 用逗号分隔，如 \"1,3\"；"
-                     "用 doubao_choose 选，任务会接着跑" if e.multi else
-                     "用 doubao_choose(choice=序号或标题) 选一个，任务会接着跑"),
-        }
-    except BlockedDialog as e:
-        return {
-            "ok": False,
-            "status": "blocked",
-            "error": str(e),
-            "dialog": e.dialog,
-            "conversation_id": e.conversation_id or conversation_id,
-            "hint": "豆包界面上弹了对话框，没人点掉任务就没法继续。"
-                    "去客户端窗口把它处理掉，再 doubao_wait 接着等",
-        }
-    except CDPError as e:
-        return {"ok": False, "error": str(e), "hint": _hint(), **_shot_note()}
-    except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint(), **_shot_note()}
+def tool_doubao_wait(conversation_id: str = "", timeout: int = 600, cancel=None) -> dict:
+    def wait(db, cid):
+        return db.wait_for_answer(conversation_id=cid or None, timeout=timeout,
+                                  on_progress=_progress, cancel_check=cancel)
+    return _turn(wait, conversation_id, resume=True)
 
 
-def tool_doubao_choose(choice: str = "", timeout: int = 300,
-                       choices=None) -> dict:
-    prog = _current_progress()
-
-    def on_progress(state):
-        if prog:
-            msg = (state or {}).get("timer") or (state or {}).get("phase") or ""
-            if not msg:
-                msg = "已等 %d 秒，豆包仍在处理" % int(time.time() - prog.started)
-            prog.update(message=msg)
-    try:
-        with DoubaoCDP() as db:
-            if choices:
-                # 整套问卷一次答完：每项对应一次面板，多选写 "1,3"
-                res = db.answer_choices(choices, timeout=timeout,
-                                        on_progress=on_progress)
-                picked = "｜".join(f'{p["picked"]}({p["mode"]})'
-                                   for p in res["picked"])
-                answer, arts = res["answer"], res["artifacts"]
-            else:
-                p = db.pick_choice(choice)
-                r = db._wait_reply(timeout=timeout, on_progress=on_progress)
-                picked = f'{p["picked"]}({p["mode"]})'
-                answer, arts = r["answer"], r["artifacts"]
-            conv = db.current_conversation()
-        dirs = {os.path.dirname(a["path"]) for a in arts}
-        return {
-            "ok": True,
-            "status": "done",
-            "choice": picked,
-            "answer": answer,
-            "artifacts": arts,
-            "artifact_dir": dirs.pop() if len(dirs) == 1 else None,
-            "conversation_id": conv.get("conversation_id"),
-            "conversation_title": conv.get("title"),
-        }
-    except CancelledError:
-        raise
-    except NeedsChoice as e:
-        return {
-            "ok": False,
-            "status": "awaiting_choice",
-            "error": str(e),
-            "question": e.question,
-            "choices": e.choices,
-            "hint": "又弹了新的选项，再调一次 doubao_choose",
-        }
-    except BlockedDialog as e:
-        return {
-            "ok": False,
-            "status": "blocked",
-            "error": str(e),
-            "dialog": e.dialog,
-            "conversation_id": e.conversation_id,
-            "hint": "豆包界面上弹了对话框，没人点掉任务就没法继续。"
-                    "去客户端窗口把它处理掉，再 doubao_wait(conversation_id=...) 接着等",
-        }
-    except CDPError as e:
-        return {"ok": False, "error": str(e), "hint": _hint(), **_shot_note()}
-    except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint(), **_shot_note()}
+def tool_doubao_choose(choice: str = "", timeout: int = 300, choices=None,
+                       conversation_id="", panel_id="", cancel=None) -> dict:
+    if not choices and not choice:
+        return {"ok": False, "error": "请传入 choice 或 choices"}
+    def choose(db, cid):
+        if cid:
+            db.open_conversation(cid)
+        if not cid or db.current_conversation().get("conversation_id") != cid:
+            raise CDPError("无法确认目标会话，未选择")
+        panel = db.choices()
+        expected = panel_id or db.turn_context.get("panel_id")
+        if not panel or not panel.get("choices"):
+            raise CDPError("当前会话没有待选题目")
+        actual = dict(question=panel.get("question", ""), step=panel.get("step", ""),
+                      choices=panel["choices"], multi=bool(panel.get("multi")))
+        if expected and expected != _panel_id(actual):
+            raise NeedsChoice("题目已变化", conversation_id=cid, **actual)
+        if cancel and cancel():
+            raise CancelledError("选择前已取消")
+        if choices:
+            r = db.answer_choices(choices, timeout=timeout, on_progress=_progress,
+                                  cancel_check=cancel, expected_panel=panel)
+            picked = r["picked"]
+        else:
+            picked = [db.pick_choice(choice, cancel_check=cancel, expected_panel=panel)]
+            r = db._wait_reply(timeout=timeout, on_progress=_progress, cancel_check=cancel)
+        return dict(choice="｜".join("%s(%s)" % (p["picked"], p["mode"]) for p in picked),
+                    answer=r["answer"], artifacts=r["artifacts"])
+    return _turn(choose, conversation_id, resume=True)
 
 
 def tool_doubao_conversations(limit: int = 20, keyword: str = "") -> dict:
     try:
-        with DoubaoCDP() as db:
+        with client() as db:
             items = db.list_conversations(limit=limit, keyword=keyword)
             cur = db.current_conversation()
         return {
@@ -703,7 +610,7 @@ def tool_doubao_conversations(limit: int = 20, keyword: str = "") -> dict:
 
 def tool_doubao_conversation() -> dict:
     try:
-        with DoubaoCDP() as db:
+        with client() as db:
             conv = db.current_conversation()
         return {"ok": bool(conv.get("conversation_id")), **conv}
     except CDPError as e:
@@ -715,7 +622,7 @@ def tool_doubao_conversation() -> dict:
 def tool_doubao_messages(conversation_id: str = "", limit: int = 30,
                          max_chars: int = 4000) -> dict:
     try:
-        with DoubaoCDP() as db:
+        with client() as db:
             r = db.history(conversation_id=(conversation_id or None),
                            limit=limit, max_chars=max_chars)
         return {"ok": True, **r}
@@ -728,7 +635,7 @@ def tool_doubao_messages(conversation_id: str = "", limit: int = 30,
 def tool_doubao_library(kind: str = "workbench", limit: int = 30,
                         keyword: str = "", restore: bool = True) -> dict:
     try:
-        with DoubaoCDP() as db:
+        with client() as db:
             r = db.library(kind=kind, limit=limit, keyword=keyword,
                            restore=restore)
         return {"ok": True, **r}
@@ -742,245 +649,34 @@ def tool_doubao_ask_file(question: str, path: str, timeout: int = 600,
                          conversation_id: str = "", cancel=None) -> dict:
     if not os.path.exists(path):
         return {"ok": False, "error": f"路径不存在: {path}"}
-    prompt = f"请读取这个本地路径：{path}\n\n{question}"
-    try:
-        with DoubaoCDP() as db:
-            ans = db.ask(prompt, timeout=timeout,
-                         conversation_id=(conversation_id or None),
-                         cancel_check=cancel)
-        return {"ok": True, "answer": ans, "path": path}
-    except CancelledError:
-        raise
-    except NeedsChoice as e:
-        return {
-            "ok": False,
-            "status": "awaiting_choice",
-            "error": str(e),
-            "question": e.question,
-            "choices": e.choices,
-            "multi": e.multi,
-            "step": e.step,
-            "conversation_id": e.conversation_id,
-            "hint": ("这是多选题，choice 用逗号分隔，如 \"1,3\"；"
-                     "用 doubao_choose 选，任务会接着跑" if e.multi else
-                     "用 doubao_choose(choice=序号或标题) 选一个，任务会接着跑"),
-        }
-    except BlockedDialog as e:
-        return {
-            "ok": False,
-            "status": "blocked",
-            "error": str(e),
-            "dialog": e.dialog,
-            "conversation_id": e.conversation_id,
-            "hint": "豆包界面上弹了对话框，没人点掉任务就没法继续。"
-                    "去客户端窗口把它处理掉，再 doubao_wait(conversation_id=...) 接着等",
-        }
-    except CDPError as e:
-        return {"ok": False, "error": str(e), "hint": _hint(), **_shot_note()}
-    except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint(), **_shot_note()}
+    prompt = f"请读取这个本地路径：{os.path.abspath(path)}\n\n{question}"
+    result = tool_doubao_ask(prompt, timeout, conversation_id, cancel,
+                              mode="work", env="local")
+    return dict(result, path=path)
 
 
 def tool_doubao_cloud_get(conversation_id: str = "", path: str = "",
-                          dest: str = "", timeout: int = 240,
-                          max_bytes: int = None, cancel=None) -> dict:
-    """取回云电脑会话里的产物文件；path 为空（或以 / 结尾）时列出云端目录。
-
-    做法：同一个云电脑会话里继续追问，云端终端把文件 base64 贴回正文，
-    本地解码 → 校验 sha256 → 落盘。小文件一条追问（20~60 秒）；大文件按
-    120 行一段逐段要（每段约 6.8KB 原文），越大越慢。
-    """
-    prog = _current_progress()
-
-    def tick(msg):
-        if prog:
-            try:
-                prog.update(message=msg)
-            except Exception:
-                pass
-
-    limit = MAX_BYTES if not max_bytes else int(max_bytes)
+                           dest: str = "", timeout: int = 240,
+                           max_bytes: int = None, cancel=None, **options) -> dict:
     try:
-        with DoubaoCDP() as db:
-            db.connect()
-            cid = (conversation_id or "").strip()
-            if cid:
-                db.open_conversation(cid)
-            else:
-                cid = (db.current_conversation() or {}).get("conversation_id") or ""
-            if not cid:
-                raise CloudFetchError(
-                    "没拿到会话 ID：请传 conversation_id，或先切到要取文件的云电脑会话",
-                    reason="no_conversation")
-            env_text = db.current_env() or ""
-            if "云电脑" not in env_text:
-                return {
-                    "ok": False, "status": "not_cloud", "conversation_id": cid,
-                    "error": "当前会话不是云电脑环境（界面显示：%s）"
-                             % (env_text or "本地电脑"),
-                    "hint": "doubao_cloud_get 只对云电脑会话有效；"
-                            "本地会话的产物看 doubao_ask 返回的 artifacts",
-                }
-            st = db.task_state()
-            if st.get("working") and st.get("break_visible"):
-                return {
-                    "ok": False, "status": "running", "conversation_id": cid,
-                    "progress": st,
-                    "hint": "会话里还有任务在跑，先用 doubao_wait(conversation_id=...) "
-                            "等它跑完再取",
-                }
-            workdir = cloud_workdir(cid)
-
-            # ── 列目录 ──
-            raw_path = str(path or "").strip()
-            if not raw_path or raw_path.endswith("/"):
-                target_dir = resolve_cloud_path(raw_path, workdir) or workdir
-                if len(target_dir) > 1:
-                    target_dir = target_dir.rstrip("/")
-                tick("列云电脑目录：%s" % target_dir)
-                res = db.ask_until(list_prompt(target_dir), check=lambda t: False,
-                                   timeout=timeout, cancel_check=cancel)
-                ans = res.get("text") or ""
-                files = parse_list_output(ans)
-                if not files and looks_not_found(ans):
-                    return {
-                        "ok": False, "status": "not_found", "conversation_id": cid,
-                        "cloud_dir": target_dir,
-                        "error": "云端目录不存在或读不到：%s" % target_dir,
-                        "detail": ans[:300],
-                    }
-                return {
-                    "ok": True, "status": "done", "mode": "list",
-                    "conversation_id": cid,
-                    "cloud_dir": target_dir, "cloud_workdir": workdir,
-                    "count": len(files), "files": files,
-                    "note": None if files else "云端目录下没找到文件（目录为空，或沙箱已被回收）",
-                    "hint": "用 doubao_cloud_get(conversation_id=..., path=云端路径) 取某个文件",
-                }
-
-            # ── 取文件 ──
-            target = resolve_cloud_path(raw_path, workdir)
-            tick("问云端文件信息：%s" % target)
-
-            def _meta_ready(t):
-                m = parse_meta(t)
-                if m["size"] is not None and m["sha256"]:
-                    return True
-                if looks_not_found(t):
-                    raise CloudFetchError(
-                        "云端读不到这个文件：%s" % target, reason="not_found",
-                        detail={"answer": (t or "")[:300]},
-                        hint="先用 doubao_cloud_get(conversation_id=..., path='') 列目录看看路径；"
-                             "沙箱被回收后旧文件也会没了")
-                return False
-
-            meta_res = db.ask_until(meta_prompt(target), check=_meta_ready,
-                                    timeout=timeout, cancel_check=cancel)
-            meta_text = meta_res.get("text") or ""
-            meta = parse_meta(meta_text)
-            size, want_sha = meta["size"], meta["sha256"]
-            if size is None or not want_sha:
-                raise CloudFetchError(
-                    "云端没返回文件大小/sha256（可能路径是目录，或模型没照做）",
-                    reason="meta_failed", detail={"answer": meta_text[:300]})
-            if size > limit:
-                raise CloudFetchError(
-                    "文件 %d 字节，超过单次取回上限 %d 字节" % (size, limit),
-                    reason="too_big", detail={"size": size, "max_bytes": limit},
-                    hint="可以调大 max_bytes，或先在云端把文件压缩/拆小再取")
-
-            local_path = local_save_path(cid, target, dest)
-            os.makedirs(os.path.dirname(local_path), exist_ok=True)
-            if size == 0:
-                with open(local_path, "wb") as f:
-                    f.write(b"")
-                return {
-                    "ok": True, "status": "done", "mode": "get",
-                    "conversation_id": cid, "cloud_path": target,
-                    "local_path": local_path, "size": 0,
-                    "sha256": hashlib.sha256(b"").hexdigest(),
-                    "verified": True, "chunks": 0,
-                }
-
-            chunks = plan_chunks(size)
-            parts = []
-            for idx, (first, last) in enumerate(chunks, 1):
-                want = expected_chars(size, first, last)
-                tick("取第 %d/%d 段（共 %d 字节）" % (idx, len(chunks), size))
-                got = ""
-                last_text = ""
-                for attempt in range(2):
-                    res = db.ask_until(
-                        chunk_prompt(target, first, last),
-                        check=lambda t, want=want: len(extract_b64_answer(t, want)) >= want,
-                        timeout=timeout, cancel_check=cancel)
-                    last_text = res.get("text") or ""
-                    got = extract_b64_answer(last_text, want)
-                    if len(got) == want:
-                        break
-                if len(got) != want:
-                    raise CloudFetchError(
-                        "第 %d/%d 段没取全（要 %d 字符，拿到 %d 字符）"
-                        % (idx, len(chunks), want, len(got)),
-                        reason="chunk_failed",
-                        detail={"chunk": idx, "chunks": len(chunks),
-                                "want_chars": want, "got_chars": len(got),
-                                "answer": last_text[:200]})
-                parts.append(got)
-
-            raw = decode_b64("".join(parts))
-            if len(raw) != size:
-                raise CloudFetchError(
-                    "解出来的字节数不对：云端 %d 字节，拿到 %d 字节" % (size, len(raw)),
-                    reason="size_mismatch")
-            actual_sha = hashlib.sha256(raw).hexdigest()
-            if actual_sha != want_sha:
-                raise CloudFetchError(
-                    "sha256 校验不过（内容可能抄错或被截断）",
-                    reason="sha_mismatch",
-                    detail={"cloud_sha256": want_sha, "local_sha256": actual_sha})
-            with open(local_path, "wb") as f:
-                f.write(raw)
-            return {
-                "ok": True, "status": "done", "mode": "get",
-                "conversation_id": cid, "cloud_path": target,
-                "local_path": local_path, "size": size,
-                "sha256": actual_sha, "verified": True,
-                "chunks": len(chunks),
-            }
-    except CloudFetchError as e:
-        out = {"ok": False, "status": e.reason, "error": str(e)}
-        if e.detail:
-            out["detail"] = e.detail
-        if e.hint:
-            out["hint"] = e.hint
-        return out
+        with client() as db:
+            result = transfer(db, conversation_id, path, dest, timeout, max_bytes,
+                              cancel, lambda msg: _progress({"phase": msg}), **options)
+            if result.get("status") == "running":
+                result["ok"] = True
+            return result
+    except CloudFetchError as exc:
+        return dict(ok=False, status=exc.reason, error=str(exc), detail=exc.detail,
+                    hint=exc.hint, conversation_id=conversation_id)
     except CancelledError:
         raise
-    except NeedsChoice as e:
-        return {
-            "ok": False, "status": "awaiting_choice", "error": str(e),
-            "question": e.question, "choices": e.choices,
-            "multi": e.multi, "step": e.step,
-            "conversation_id": e.conversation_id,
-            "hint": "云端反问澄清了：用 doubao_choose 选一个，选完再重新调用 doubao_cloud_get",
-        }
-    except BlockedDialog as e:
-        return {
-            "ok": False, "status": "blocked", "error": str(e),
-            "dialog": e.dialog, "conversation_id": e.conversation_id,
-            "hint": "豆包界面上弹了对话框，没人点掉就没法继续。"
-                    "去客户端窗口把它处理掉，再重新调用 doubao_cloud_get",
-        }
-    except CDPError as e:
-        return {"ok": False, "error": str(e), "hint": _hint(), **_shot_note()}
-    except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}", "hint": _hint(), **_shot_note()}
+    except Exception as exc:
+        return _pending(exc, conversation_id)
 
 
 def tool_doubao_models() -> dict:
     try:
-        with DoubaoCDP() as db:
+        with client() as db:
             items = db.list_models()
             cur = db.current_model()
         return {"ok": bool(items), "current": cur, "count": len(items), "models": items}
@@ -991,7 +687,7 @@ def tool_doubao_models() -> dict:
 
 
 def tool_doubao_status() -> dict:
-    st = DoubaoCDP().status()
+    st = client().status()
     st["client_exe_exists"] = os.path.exists(CLIENT_EXE)
     health = st.get("health") or {}
     missing = health.get("missing_required") or []
@@ -1035,22 +731,11 @@ def tool_doubao_launch(port: int = DEFAULT_CDP_PORT) -> dict:
 
 def _hint() -> str:
     return (
-        "请确认：1) 豆包客户端在运行且开了 --remote-debugging-port=9222；"
+        "请确认：1) 豆包客户端在运行且开了 --remote-debugging-port=%d" % port_number() + "；"
         "2) 已登录；3) 主界面已加载（不是登录页）。"
         "可用 doubao_status 检查，或 doubao_launch 启动。"
     )
 
-
-# 会独占豆包窗口的工具。窗口只有一个，所以这些必须串行；
-# 串行靠锁，不靠单线程读循环——否则一个三分钟的 ask 会把整个服务堵死。
-CDP_TOOLS = {
-    "doubao_ask", "doubao_ask_file",
-    "doubao_cloud_get",
-    "doubao_conversations", "doubao_conversation", "doubao_models",
-    "doubao_messages",
-    "doubao_library",
-    "doubao_status", "doubao_launch",
-}
 
 DISPATCH = {
     "doubao_ask": lambda a, c=None: tool_doubao_ask(
@@ -1078,14 +763,16 @@ DISPATCH = {
     "doubao_models": lambda a, c=None: tool_doubao_models(),
     "doubao_choose": lambda a, c=None: tool_doubao_choose(
         a.get("choice", ""), int(a.get("timeout", 300)),
-        a.get("choices") or []),
+        a.get("choices") or [], a.get("conversation_id", ""), a.get("panel_id", ""), c),
     "doubao_wait": lambda a, c=None: tool_doubao_wait(
-        a.get("conversation_id", ""), int(a.get("timeout", 600))),
+        a.get("conversation_id", ""), int(a.get("timeout", 600)), c),
     "doubao_status": lambda a, c=None: tool_doubao_status(),
-    "doubao_launch": lambda a, c=None: tool_doubao_launch(int(a.get("port", DEFAULT_CDP_PORT))),
+    "doubao_launch": lambda a, c=None: tool_doubao_launch(port_number(a.get("port"))),
 }
 
 
+CDP_TOOLS = set(DISPATCH)
+_INFLIGHT = set()
 # ─────────────────────────── MCP stdio 协议 ───────────────────────────
 
 # 多个工作线程会同时写 stdout，必须加锁，否则两行 JSON 会交错成废数据
@@ -1094,8 +781,6 @@ _WRITE_LOCK = threading.Lock()
 # 进度通知的默认节流间隔（秒）。客户端没给 progressToken 时完全不发。
 PROGRESS_MIN_INTERVAL = 2.0
 
-# 豆包窗口级互斥：同一时刻只允许一个工具真的去操作界面
-_CDP_LOCK = threading.Lock()
 # 已取消的请求 id 集合
 _CANCEL_LOCK = threading.Lock()
 _CANCELLED = set()
@@ -1119,7 +804,8 @@ def _reply(mid, result=None, error=None):
 
 def _mark_cancelled(mid):
     with _CANCEL_LOCK:
-        _CANCELLED.add(mid)
+        if mid in _INFLIGHT:
+            _CANCELLED.add(mid)
 
 
 def _is_cancelled(mid) -> bool:
@@ -1130,6 +816,7 @@ def _is_cancelled(mid) -> bool:
 def _clear_cancelled(mid):
     with _CANCEL_LOCK:
         _CANCELLED.discard(mid)
+        _INFLIGHT.discard(mid)
 
 
 def _log(text: str):
@@ -1153,6 +840,7 @@ class Progress:
         self.min_interval = (PROGRESS_MIN_INTERVAL if min_interval is None
                              else min_interval)
         self._last = 0.0
+        self._last_value = -1
         self.started = time.time()
 
     def update(self, seconds=None, message: str = "") -> bool:
@@ -1164,6 +852,8 @@ class Progress:
             return False
         self._last = now
         secs = int(seconds if seconds is not None else now - self.started)
+        secs = max(secs, self._last_value + 1)
+        self._last_value = secs
         params = {"progressToken": self.token, "progress": secs}
         if self.total:
             params["total"] = self.total
@@ -1186,110 +876,128 @@ def _set_progress(reporter):
     _PROGRESS_LOCAL.reporter = reporter
 
 
+def _invoke(name, args, cancel=None):
+    fn = DISPATCH[name]
+    if name not in CDP_TOOLS:
+        return fn(args, cancel)
+    port = port_number(args.get("port") if name == "doubao_launch" else None)
+    with window_lock(port, cancel):
+        return fn(args, cancel)
+
+
 def _handle_tool_call(mid, params):
-    """在工作线程里跑。协议层不阻塞，界面层由 _CDP_LOCK 串行。"""
+    """Run in a worker. All GUI operations use the same OS lock as the CLI."""
     name = params.get("name")
-    args = params.get("arguments") or {}
-    fn = DISPATCH.get(name)
-    if not fn:
-        _reply(mid, {"content": [{"type": "text", "text": f"未知工具: {name}"}],
-                     "isError": True})
-        return
-    _log(f"call {name} #{mid} {json.dumps(args, ensure_ascii=False)[:200]}")
+    args = params.get("arguments", {})
+    modern = _modern(params)
     cancel = lambda: _is_cancelled(mid)
-
-    # 客户端在 params._meta 里塞了 progressToken，就按节流实时报进度
-    meta = params.get("_meta") or {}
-    timeout = args.get("timeout")
-    reporter = Progress(meta.get("progressToken"),
-                        total=int(timeout) if isinstance(timeout, (int, float)) else None)
-    _set_progress(reporter)
     try:
-        if cancel():
-            _reply(mid, error={"code": -32800, "message": "请求已取消"})
+        if not isinstance(name, str) or not isinstance(args, dict):
+            _reply(mid, error={"code": -32602, "message": "工具名或参数格式不正确"})
             return
-        if name in CDP_TOOLS:
-            # 排队期间也要能被取消：不能死等锁
-            while not _CDP_LOCK.acquire(timeout=0.5):
-                if cancel():
-                    _reply(mid, error={"code": -32800, "message": "请求已取消（排队中）"})
-                    return
-            try:
-                out = fn(args, cancel)
-            finally:
-                _CDP_LOCK.release()
-        else:
-            out = fn(args, cancel)
-
+        if name not in DISPATCH:
+            if modern:
+                _reply(mid, error={"code": -32602, "message": "未知工具"})
+            else:
+                _reply(mid, {"content": [{"type": "text", "text": "未知工具"}], "isError": True})
+            return
+        _log("call " + name)
+        reporter = Progress((params.get("_meta") or {}).get("progressToken"))
+        _set_progress(reporter)
+        if cancel():
+            raise CancelledError("请求已取消")
+        out = _invoke(name, args, cancel)
         if out is None:
             out = {"ok": False, "error": "工具没有返回结果"}
-        text = json.dumps(out, ensure_ascii=False, indent=1)
-        _reply(mid, {
-            "content": [{"type": "text", "text": text}],
-            "isError": not out.get("ok", True),
-        })
     except CancelledError as e:
-        # 取消不是“工具失败”，用 JSON-RPC 的 -32800 单独表示
         _reply(mid, error={"code": -32800, "message": str(e)})
+        return
     except Exception as e:
         out = {"ok": False, "error": f"{type(e).__name__}: {e}"}
-        _reply(mid, {"content": [{"type": "text",
-                                  "text": json.dumps(out, ensure_ascii=False)}],
-                     "isError": True})
     finally:
         _clear_cancelled(mid)
         _set_progress(None)
+    result = {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}],
+              "isError": not out.get("ok", True)}
+    if modern:
+        result.update(_modern_result(structuredContent=out))
+    _reply(mid, result)
+
+
+MCP_PREFIX = "io.modelcontextprotocol/"
+MODERN = "2026-07-28"
+INFO = {"name": "doubao-client", "version": SERVER_VERSION}
+
+
+def _modern(params):
+    return (params.get("_meta") or {}).get(MCP_PREFIX + "protocolVersion") == MODERN
+
+
+def _modern_result(**items):
+    return dict(resultType="complete", _meta={MCP_PREFIX + "serverInfo": INFO}, **items)
+
+
+def _dispatch_request(req, pool):
+    method, mid, params = req.get("method"), req.get("id"), req.get("params", {})
+    if mid is None:
+        if method == "notifications/cancelled" and isinstance(params, dict):
+            rid = params.get("requestId")
+            if type(rid) in (int, str):
+                _mark_cancelled(rid)
+        return
+    if type(mid) not in (int, str) or not isinstance(method, str) or req.get("jsonrpc") != "2.0":
+        _reply(None, error={"code": -32600, "message": "Invalid request"})
+        return
+    if not isinstance(params, dict) or not isinstance(params.get("_meta", {}), dict):
+        _reply(mid, error={"code": -32602, "message": "Invalid params"})
+        return
+    meta = params.get("_meta", {})
+    version = meta.get(MCP_PREFIX + "protocolVersion")
+    modern = _modern(params)
+    if method == "server/discover" or any(k in meta for k in (
+            MCP_PREFIX+"protocolVersion", MCP_PREFIX+"clientCapabilities", MCP_PREFIX+"clientInfo")):
+        if not isinstance(version, str) or not isinstance(meta.get(MCP_PREFIX+"clientCapabilities"), dict):
+            _reply(mid, error={"code": -32602, "message": "Missing MCP request metadata"})
+            return
+        if not modern:
+            _reply(mid, error={"code": -32022, "message": "Unsupported protocol version",
+                               "data": {"supported": [MODERN], "requested": version}})
+            return
+    if method == "server/discover":
+        _reply(mid, _modern_result(supportedVersions=[MODERN], capabilities={"tools": {}}))
+    elif method == "initialize" and not modern:
+        _reply(mid, {"protocolVersion": negotiate_protocol(params.get("protocolVersion")),
+                     "capabilities": {"tools": {}}, "serverInfo": INFO})
+    elif method == "tools/list":
+        _reply(mid, _modern_result(tools=TOOLS) if modern else {"tools": TOOLS})
+    elif method == "tools/call":
+        with _CANCEL_LOCK:
+            if mid in _INFLIGHT:
+                _reply(mid, error={"code": -32600, "message": "Duplicate request ID"})
+                return
+            _INFLIGHT.add(mid)
+        pool.submit(_handle_tool_call, mid, params)
+    elif method == "ping" and not modern:
+        _reply(mid, {})
+    else:
+        _reply(mid, error={"code": -32601, "message": "未知方法"})
 
 
 def serve():
-    _log(f"MCP server starting (stdio), server {SERVER_VERSION}, "
-         f"protocol <= {LATEST_PROTOCOL}")
-    pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="rpc")
-    try:
+    _log(f"MCP stdio {SERVER_VERSION}, modern {MODERN}, legacy <= {LATEST_PROTOCOL}")
+    with ThreadPoolExecutor(max_workers=8, thread_name_prefix="rpc") as pool:
         for line in sys.stdin:
-            line = line.strip()
-            if not line:
+            if not line.strip():
                 continue
             try:
                 req = json.loads(line)
-            except Exception as e:
-                _log(f"parse error: {e}")
+            except ValueError:
+                _reply(None, error={"code": -32700, "message": "Parse error"})
                 continue
-
-            method = req.get("method")
-            mid = req.get("id")
-            params = req.get("params") or {}
-
-            # 通知类：没有 id，按规范不需要回。唯独取消必须立刻记下来，
-            # 否则客户端点了停止，工作线程还在那儿慢跑。
-            if mid is None:
-                if method == "notifications/cancelled":
-                    rid = params.get("requestId")
-                    if rid is not None:
-                        _mark_cancelled(rid)
-                        _log(f"cancel #{rid}")
+            if not isinstance(req, dict):
+                _reply(None, error={"code": -32600, "message": "Invalid request"})
                 continue
-
-            if method == "initialize":
-                _reply(mid, {
-                    "protocolVersion": negotiate_protocol(
-                        params.get("protocolVersion")),
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "doubao-client", "version": SERVER_VERSION},
-                })
-            elif method == "tools/list":
-                _reply(mid, {"tools": TOOLS})
-            elif method == "tools/call":
-                # 丢给线程池：读循环立刻回去读下一行，长任务不再堵住协议层
-                pool.submit(_handle_tool_call, mid, params)
-            elif method == "ping":
-                # 2026-07-28 版规范已删除 ping（保活交给传输层）。
-                # 留着只为兼容旧客户端，不再算作能力声明。
-                _reply(mid, {})
-            else:
-                _reply(mid, error={"code": -32601, "message": f"未知方法: {method}"})
-    finally:
-        pool.shutdown(wait=True)
+            _dispatch_request(req, pool)
 
 
 def cli():
@@ -1308,7 +1016,7 @@ def cli():
         if not fn:
             print(f"未知工具: {name}")
             sys.exit(1)
-        out = fn(args, None)
+        out = _invoke(name, args)
         print(json.dumps(out, ensure_ascii=False, indent=1))
         return
     serve()

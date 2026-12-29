@@ -19,6 +19,7 @@
     本项目不构造 HTTP 请求，只在真实客户端里完成输入和发送。
 """
 import base64
+from collections import Counter
 import json
 import os
 import re
@@ -30,6 +31,9 @@ import requests
 from websocket import create_connection
 from websocket import (WebSocketConnectionClosedException,
                        WebSocketTimeoutException)
+
+from . import turn
+from .artifacts import MEDIA_EXT, collect_local
 
 
 DEFAULT_CDP_PORT = 9222
@@ -122,7 +126,7 @@ def shape_history(msgs: list, limit: int = 30, max_chars: int = 4000) -> dict:
     out = []
     clipped = 0
     for m in picked:
-        text = (m.get("text") or "").strip()
+        text = (m.get("text") or "").strip("\r\n")
         if max_chars and len(text) > max_chars:
             text = text[:max_chars] + "…（已截断）"
             clipped += 1
@@ -136,6 +140,14 @@ def shape_history(msgs: list, limit: int = 30, max_chars: int = 4000) -> dict:
 
 class CDPError(RuntimeError):
     pass
+
+
+class SendUnknown(CDPError):
+    """A send was attempted but the client has not confirmed this turn."""
+
+    def __init__(self, message: str, conversation_id: str = ""):
+        super().__init__(message)
+        self.conversation_id = conversation_id or ""
 
 
 class CancelledError(CDPError):
@@ -211,7 +223,7 @@ SELECTOR_CHECKS = [
 
 # _call 里允许「掉线重连后再试一次」的方法。只读类才重放：
 # Input.* 如果一半断了，重放可能把字打两遍，宁可报错。
-_RECONNECT_SAFE = ("Runtime.evaluate", "Page.captureScreenshot", "Page.navigate")
+_RECONNECT_SAFE = ("Page.captureScreenshot", "DOM.getDocument")
 
 
 class DoubaoCDP:
@@ -231,6 +243,11 @@ class DoubaoCDP:
         self.last_permission = None
         self.last_project = None
         self._art_baseline = {}
+        self.turn_context = {}
+        self.on_turn_update = None
+        self._sending_to = None
+        self._send_cancel = None
+        self._enter_attempted = False
 
     # ---------- 连接管理 ----------
 
@@ -306,7 +323,8 @@ class DoubaoCDP:
     # ---------- CDP 基础调用 ----------
 
     def _call(self, method: str, params: dict = None, timeout: int = 90,
-              _retry: bool = True) -> dict:
+              _retry: bool = True, _read_only: bool = False) -> dict:
+        safe = method in _RECONNECT_SAFE or (method == "Runtime.evaluate" and _read_only)
         if not self.ws:
             raise CDPError("未连接，先调用 connect()")
         self._mid += 1
@@ -315,7 +333,7 @@ class DoubaoCDP:
         try:
             self.ws.send(payload)
         except Exception as e:
-            if self._can_reconnect(method, e, _retry):
+            if safe and _retry and self._looks_like_drop(e):
                 self._reconnect()
                 return self._call(method, params, timeout, _retry=False)
             raise CDPError(f"CDP 发送失败（{method}）: {type(e).__name__}: {e}")
@@ -327,7 +345,7 @@ class DoubaoCDP:
                 # 以前这里 break 后静默返回 {}，上层把 None 当成「没有消息」，
                 # 于是一路空转到超时，真实原因全丢。现在直接抛出。
                 # 但连接断了（客户端重启/页面刷新）不算死局：只读方法重连后重试一次。
-                if self._can_reconnect(method, e, _retry):
+                if safe and _retry and self._looks_like_drop(e):
                     self._reconnect()
                     return self._call(method, params, timeout, _retry=False)
                 raise CDPError(f"CDP 读取失败（{method}）: {type(e).__name__}: {e}")
@@ -350,10 +368,6 @@ class DoubaoCDP:
         return any(k in s for k in ("already closed", "connection closed",
                                     "broken pipe", "connection reset"))
 
-    def _can_reconnect(self, method: str, err: Exception, retry: bool) -> bool:
-        return bool(retry and method in _RECONNECT_SAFE
-                    and self._looks_like_drop(err))
-
     def _reconnect(self) -> None:
         """CDP 连接断了就重连（重新找 doubao-chat 目标，页面可能已经换了）"""
         try:
@@ -362,14 +376,15 @@ class DoubaoCDP:
             pass
         self.connect()
 
-    def ev(self, expr: str, await_p: bool = False, timeout: int = 60000):
-        """执行 JS，返回值"""
+    def ev(self, expr: str, await_p: bool = False, timeout: int = 60000,
+           read_only: bool = False):
+        """只有显式声明无副作用的脚本才允许掉线后重放一次。"""
         r = self._call("Runtime.evaluate", {
             "expression": expr,
             "returnByValue": True,
             "awaitPromise": await_p,
             "timeout": timeout,
-        })
+        }, _read_only=read_only)
         res = r.get("result") or {}
         if "exceptionDetails" in res:
             exc = res["exceptionDetails"]
@@ -514,8 +529,11 @@ class DoubaoCDP:
 
     def current_conversation(self) -> dict:
         """当前打开的是哪个会话"""
-        href = self.ev("location.href", timeout=8000) or ""
-        title = self.ev("document.title", timeout=8000) or ""
+        page = self.ev("({href: location.href, title: document.title})",
+                       timeout=8000, read_only=True)
+        if not isinstance(page, dict):
+            raise CDPError("未能识别当前会话")
+        href, title = page.get("href") or "", page.get("title") or ""
         return {
             "conversation_id": conv_id_from_url(href),
             "url": href,
@@ -591,8 +609,8 @@ class DoubaoCDP:
         while time.time() < deadline:
             time.sleep(0.6)
             try:
-                href = self.ev("location.href", timeout=5000) or ""
-                if cid not in href:
+                href = self.ev("location.href", timeout=5000, read_only=True) or ""
+                if conv_id_from_url(href) != cid:
                     continue
                 if self.ev("document.querySelectorAll('[contenteditable=\"true\"]')"
                            ".length > 0", timeout=5000):
@@ -610,14 +628,17 @@ class DoubaoCDP:
         if not self.ws:
             self.connect()
 
-        if conv_id_from_url(self.ev("location.href", timeout=8000) or "") == cid:
+        if conv_id_from_url(self.ev("location.href", timeout=8000, read_only=True) or "") == cid:
             return self.current_conversation()
 
         # 1) 点侧边栏
         try:
             self.ev(self._CLICK_CONV_JS.replace("__CID__", cid), timeout=8000)
         except CDPError:
-            pass
+            # 回执丢失时只查证跳转结果，不再发起第二种导航。
+            if self._wait_conv(cid, wait):
+                return self.current_conversation()
+            raise
         if self._wait_conv(cid, wait):
             return self.current_conversation()
 
@@ -626,7 +647,9 @@ class DoubaoCDP:
             self._call("Page.navigate",
                        {"url": f"doubao://doubao-chat/chat/{cid}"}, timeout=15000)
         except CDPError:
-            pass
+            if self._wait_conv(cid, wait):
+                return self.current_conversation()
+            raise
         if self._wait_conv(cid, wait):
             return self.current_conversation()
 
@@ -704,7 +727,8 @@ class DoubaoCDP:
       });
       return JSON.stringify({
         sh: sc.scrollHeight, ch: sc.clientHeight,
-        st: Math.round(sc.scrollTop), items: out
+        st: Math.round(sc.scrollTop), items: out,
+        missing: document.querySelectorAll('[data-testid="message_content"]').length !== out.length
       });
     })()
     """
@@ -722,7 +746,8 @@ class DoubaoCDP:
             self.connect()
         if conversation_id:
             self.open_conversation(conversation_id)
-        conv = self.current_conversation()
+        conv = self._checked_conversation(conversation_id or None)
+        cid = conv.get("conversation_id")
 
         scroller = "document.querySelector('[class*=\"v_list_scroller\"]')"
         # 只取最近 N 条时，从底部往上翻就够，别把整段历史都扫一遍
@@ -733,9 +758,12 @@ class DoubaoCDP:
             time.sleep(max(settle, 0.6))
 
         seen = {}
-        steps = 0
+        reached_end = False
+        incomplete = False
+        started_at_top = False
         for steps in range(600):
-            raw = self.ev(self._MSG_COLLECT_JS, timeout=8000)
+            self._checked_conversation(cid)
+            raw = self.ev(self._MSG_COLLECT_JS, timeout=8000, read_only=True)
             if not raw:
                 # 短会话没有虚拟列表，直接抓一次
                 raw2 = self.ev("""(() => {
@@ -750,18 +778,32 @@ class DoubaoCDP:
                               text: b ? (b.innerText || b.textContent || '') : '',
                               kind: b ? 'text' : 'other'});
                   });
-                  return JSON.stringify({sh: 0, ch: 0, st: 0, items: out});
+                  return JSON.stringify({sh: 0, ch: 0, st: 0, items: out,
+                    missing: document.querySelectorAll('[data-testid="message_content"]').length !== out.length});
                 })()""", timeout=8000)
                 raw = raw2
                 if not raw:
                     break
-            d = json.loads(raw)
-            for it in d.get("items", []):
+            try:
+                d = json.loads(raw)
+            except (TypeError, ValueError):
+                break
+            if (not isinstance(d, dict) or not isinstance(d.get("items"), list)
+                    or any(not isinstance(d.get(k), (int, float)) for k in ("st", "sh", "ch"))):
+                break
+            if not steps:
+                started_at_top = d.get("st", -1) in range(4)
+            incomplete = incomplete or d.get("missing", False) or not d["items"]
+            for it in d["items"]:
+                if not isinstance(it, dict) or not it.get("id"):
+                    incomplete = True
+                    continue
                 old = seen.get(it["id"])
                 # 同一 id 出现多次时留文字更全的那份（流式/折叠会变）
                 if old is None or len(it.get("text") or "") > len(old.get("text") or ""):
                     seen[it["id"]] = it
             if not d.get("sh"):
+                reached_end = d.get("sh") == 0 and bool(d["items"]) and not steps
                 break
             if want_all:
                 done = d["st"] + d["ch"] >= d["sh"] - 3
@@ -771,6 +813,7 @@ class DoubaoCDP:
                 with_text = sum(1 for m in seen.values() if (m.get("text") or "").strip())
                 done = with_text >= limit + 3 or d["st"] <= 3
             if done:
+                reached_end = True
                 break
             step = -0.85 if not want_all else 0.85
             self.ev(f"""(() => {{
@@ -780,6 +823,7 @@ class DoubaoCDP:
             }})()""", timeout=6000)
             time.sleep(settle)
 
+        self._checked_conversation(cid)
         # 滚动条放回底部，别把用户晾在中间
         self.ev(f"""(() => {{
           const sc = {scroller};
@@ -790,7 +834,9 @@ class DoubaoCDP:
         shaped = shape_history(list(seen.values()), limit=limit, max_chars=max_chars)
         return {"conversation_id": conv.get("conversation_id"),
                 "title": conv.get("title"),
-                "complete": want_all,
+                "complete": bool(want_all and started_at_top and reached_end
+                                 and shaped["with_text"] == shaped["scanned"]
+                                 and shaped["scanned"] and not incomplete and not shaped["clipped"]),
                 "scanned": shaped["scanned"],
                 "with_text": shaped["with_text"],
                 "skipped": shaped["scanned"] - shaped["with_text"],
@@ -1337,7 +1383,7 @@ class DoubaoCDP:
             while time.time() < deadline:
                 time.sleep(0.6)
                 try:
-                    href = self.ev("location.href", timeout=5000) or ""
+                    href = self.ev("location.href", timeout=5000, read_only=True) or ""
                 except CDPError:
                     continue
                 if href.rstrip("/").endswith("/chat"):
@@ -1357,7 +1403,10 @@ class DoubaoCDP:
 
         if self.current_mode() != mode:
             raise CDPError(f"切到{mode}模式失败，客户端界面可能改版了")
-        return {"mode": mode, "url": self.ev("location.href", timeout=6000)}
+        url = self.ev("location.href", timeout=6000, read_only=True)
+        if not url or not url.rstrip("/").endswith("/chat"):
+            raise CDPError("未进入新建页，已停止发送")
+        return {"mode": mode, "url": url}
 
     # ---------- 附件上传 ----------
 
@@ -1393,26 +1442,41 @@ class DoubaoCDP:
         if not node_id:
             raise CDPError("找不到上传用的 file input（[data-testid=upload-file-input]），"
                            "客户端界面可能改版了")
+
+        def displayed_names():
+            shown = self.ev("""(() => {
+              const el = document.querySelector('[data-testid="chat_input"]');
+              if (!el) return '';
+              const lines = [];
+              const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+              for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+                const e = n.parentElement;
+                if (e.closest('[contenteditable],textarea,[data-testid="chat_input_input"]')) continue;
+                if (e.getClientRects().length && getComputedStyle(e).visibility === 'visible')
+                  lines.push(n.textContent);
+              }
+              return lines.join('\\n');
+            })()""", timeout=5000, read_only=True) or ""
+            return Counter(line.strip() for line in shown.splitlines() if line.strip())
+
+        before = displayed_names()
         self._call("DOM.setFileInputFiles", {"files": paths, "nodeId": node_id},
                    timeout=30000)
 
-        # 等界面真的把附件挂上去：input 的 files 变了不代表上传完成。
-        # 判据是输入区文本里出现了每个文件名，数元素个数会被重复节点骗。
+        # 在同一帧按文件名精确计数。已有附件、同名少一份、只命中后缀均不能通过。
         deadline = time.time() + max(5, wait)
-        pending = {os.path.basename(p) for p in paths}
+        wanted = Counter(os.path.basename(p) for p in paths)
+        pending = wanted
         while time.time() < deadline:
             time.sleep(0.8)
             try:
-                shown = self.ev(
-                    "(() => {const el = document.querySelector('[data-testid=\"chat_input\"]')"
-                    " || document.body; return (el.innerText || '');})()", timeout=5000) or ""
+                pending = wanted - (displayed_names() - before)
             except CDPError:
                 continue
-            pending = {n for n in pending if n not in shown}
             if not pending:
                 break
         if pending:
-            raise CDPError(f"附件没挂上：{', '.join(sorted(pending))}。"
+            raise CDPError(f"附件没挂上：{', '.join(sorted(pending.elements()))}。"
                            f"可能格式不在客户端 accept 列表里，或上传被拒")
         return {"attached": paths, "count": len(paths)}
 
@@ -1420,7 +1484,7 @@ class DoubaoCDP:
 
     _ART_EXT = (".md", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt",
                 ".pdf", ".csv", ".txt", ".html", ".png", ".jpg", ".jpeg",
-                ".svg", ".json", ".zip")
+                ".svg", ".json", ".zip") + MEDIA_EXT
 
     # 右侧面板里的文件名/路径藏在属性里，实测是绝对路径：
     #   data-file-name="C:/Users/xx/Doubao/chats/2026-11-25/new-chat-1/xxx.md"
@@ -1429,8 +1493,8 @@ class DoubaoCDP:
       const attrs = ['data-file-name', 'download', 'title', 'data-path'];
       const found = Object.create(null);
       const root = document.querySelector('[data-testid="right-panel-container"]')
-                || document.querySelector('[data-testid="samantha_layout_right_side"]')
-                || document.body;
+                || document.querySelector('[data-testid="samantha_layout_right_side"]');
+      if (!root) return '[]';
       root.querySelectorAll('*').forEach(e => {
         for (const a of attrs) {
           const v = e.getAttribute(a);
@@ -1500,7 +1564,7 @@ class DoubaoCDP:
         """当前页上有没有选项面板；有就返回 {question, choices}"""
         if not self.ws:
             self.connect()
-        raw = self.ev(self._OPTIONS_JS, timeout=8000)
+        raw = self.ev(self._OPTIONS_JS, timeout=8000, read_only=True)
         if not raw:
             return {}
         try:
@@ -1570,7 +1634,17 @@ class DoubaoCDP:
             time.sleep(0.2)
         return p.get("k", "")
 
-    def pick_choice(self, choice) -> dict:
+    def _verify_panel(self, cid, expected, cancel_check):
+        self._check_cancel(cancel_check)
+        self._checked_conversation(cid)
+        current = self.choices()
+        self._checked_conversation(cid)
+        if not current:
+            raise CDPError("选项面板已消失，未继续操作")
+        if turn.panel_key(current) != turn.panel_key(expected):
+            self._needs_choice(current, cid)
+
+    def pick_choice(self, choice, cancel_check=None, expected_panel=None) -> dict:
         """选选项，返回 {picked, mode}。
 
         面板有两种：
@@ -1578,12 +1652,26 @@ class DoubaoCDP:
           - 多选（checkbox，可能是「第 3/4 题」这种问卷）：勾完再点「下一个」或提交
         choice 支持序号/标题前缀，多选用逗号分隔（"1,3"）。
         """
+        self._check_cancel(cancel_check)
+        cid = self._resume()
         data = self.choices()
+        self._checked_conversation(cid)
         if not data:
             raise CDPError("当前页面没有选项面板（可能已经选过或还没弹出来）")
+        if expected_panel and turn.panel_key(data) != turn.panel_key(expected_panel):
+            self._needs_choice(data, cid)
         wants = [x.strip() for x in str(choice).replace("，", ",").split(",") if x.strip()]
         if not wants:
             raise CDPError("choice 不能为空")
+
+        def prepare(picked):
+            # 选择可能直接提交，必须在点击前保存基线。
+            before = turn.baseline(self._nodes())
+            before["picked_hash"] = turn.fingerprint(picked)
+            self._verify_panel(cid, data, cancel_check)
+            self.turn_context["after_choice"] = before
+            self.turn_context.pop("answer_id", None)
+            self._save_turn()
 
         hits, missing = [], []
         for w in wants:
@@ -1592,25 +1680,27 @@ class DoubaoCDP:
         if missing:
             # 一个都对不上且只给了一项 → 当成自定义描述
             if len(wants) == 1 and not data.get("multi"):
-                text = self._choose_custom(wants[0])
+                prepare(wants[0])
+                text = self._choose_custom(wants[0], cid, data, cancel_check)
                 return {"picked": text, "mode": "custom"}
             titles = "、".join(f'{c["index"]}{c["title"]}' for c in data["choices"])
             raise CDPError(f"没有「{'、'.join(missing)}」。可选：{titles}")
         if not data.get("multi") and len(hits) > 1:
             raise CDPError("这是单选面板，只能选一个")
 
-        before_key = (data.get("question", ""),
-                      tuple(c["title"] for c in data["choices"]))
+        picked = "、".join(h["title"] for h in hits)
+        prepare(picked)
         for h in hits:
+            self._verify_panel(cid, data, cancel_check)
             if not self._click_label(h["index"]):
                 raise CDPError(f"点不到选项 {h['index']}{h['title']}")
 
-        picked = "、".join(h["title"] for h in hits)
         if not data.get("multi"):
             # 单选：点完就发走了，等面板变化即可
             pass
         else:
             # 多选：勾完要点「下一个」/「提交」
+            self._verify_panel(cid, data, cancel_check)
             nav = self._click_nav(["下一个", "提交", "完成", "确定", "发送"])
             if not nav:
                 raise CDPError(
@@ -1620,16 +1710,15 @@ class DoubaoCDP:
         deadline = time.time() + 12
         while time.time() < deadline:
             time.sleep(0.5)
+            self._check_cancel(cancel_check)
+            self._checked_conversation(cid)
             now = self.choices()
-            if not now:
+            if turn.panel_key(now) != turn.panel_key(data):
                 return {"picked": picked, "mode": "multi" if data.get("multi") else "single"}
-            key = (now.get("question", ""),
-                   tuple(c["title"] for c in now.get("choices") or []))
-            if key != before_key:
-                return {"picked": picked, "mode": "multi" if data.get("multi") else "single"}
-        raise CDPError("点了选项但面板没动，可能没点中")
+        raise StillRunning("选择后尚未确认面板变化，请先续等，避免重复点击",
+                           progress=self.task_state(), conversation_id=cid)
 
-    def _choose_custom(self, text: str) -> str:
+    def _choose_custom(self, text: str, cid, panel, cancel_check) -> str:
         """选项都不合适时，用面板底部的「自定义描述」输入框回答。
 
         这个框和主输入框不是同一个元素，结构也没 testid，所以按
@@ -1653,12 +1742,14 @@ class DoubaoCDP:
         if not rect:
             raise CDPError("没找到「自定义描述」输入框，也许这个面板不支持自由输入")
         p = json.loads(rect)
+        self._verify_panel(cid, panel, cancel_check)
         for t in ("mouseMoved", "mousePressed", "mouseReleased"):
             self._call("Input.dispatchMouseEvent", {
                 "type": t, "x": p["x"], "y": p["y"],
                 "button": "left", "clickCount": 1}, timeout=6000)
             time.sleep(0.15)
         time.sleep(0.4)
+        self._verify_panel(cid, panel, cancel_check)
         self._call("Input.insertText", {"text": text})
         time.sleep(0.5)
         self.ev("""(() => {
@@ -1672,6 +1763,7 @@ class DoubaoCDP:
         })()""", timeout=6000)
         time.sleep(0.5)
         # 优先点面板里的发送/提交按钮，找不到就回车
+        self._verify_panel(cid, panel, cancel_check)
         clicked = self._click_nav(["发送", "提交", "确定", "继续"])
         if not clicked:
             for t in ("keyDown", "char", "keyUp"):
@@ -1682,98 +1774,53 @@ class DoubaoCDP:
                     timeout=6000)
                 time.sleep(0.12)
         time.sleep(1.0)
-        if self.choices():
+        self._checked_conversation(cid)
+        if turn.panel_key(self.choices()) == turn.panel_key(panel):
             raise CDPError("自定义描述填了，但面板还在，可能没提交成功")
         return text
 
-    def answer_choices(self, answers, timeout: int = 300, on_progress=None) -> dict:
-        """按顺序把整套问卷答完。
-
-        answers 每项对应一次面板（多选写 "1,3"）。答完自动等结果；
-        答案不够时把当前这题交回去，不瞎填。
-        """
+    def answer_choices(self, answers, timeout: int = 300, on_progress=None,
+                       cancel_check=None, expected_panel=None) -> dict:
+        """按顺序回答问卷。题目不符或答案不足时返回当前题，不继续点击。"""
+        self._check_cancel(cancel_check)
+        cid = self._resume()
         pending = [str(a) for a in (answers or [])]
         picked = []
-        start = time.time()
-        while time.time() - start < timeout:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            self._check_cancel(cancel_check)
+            self._checked_conversation(cid)
             panel = self.choices()
             if panel:
                 if not pending:
-                    raise NeedsChoice(
-                        "答案不够，还有题没答", question=panel.get("question", ""),
-                        choices=panel["choices"], multi=panel.get("multi", False),
-                        step=panel.get("step", ""))
-                picked.append(self.pick_choice(pending.pop(0)))
+                    self._needs_choice(panel, cid)
+                picked.append(self.pick_choice(pending.pop(0), cancel_check=cancel_check,
+                                               expected_panel=expected_panel or panel))
+                expected_panel = None
                 continue
+            if expected_panel:
+                raise CDPError("选项面板已消失，未继续操作")
             try:
-                res = self._wait_reply(
-                    timeout=max(10, int(timeout - (time.time() - start))),
-                    on_progress=on_progress)
+                res = self._wait_reply(timeout=max(0, deadline - time.time()),
+                                       on_progress=on_progress, cancel_check=cancel_check)
             except NeedsChoice:
                 if pending:
                     continue
                 raise
-            return {"picked": picked, "answer": res["answer"],
-                    "artifacts": res["artifacts"]}
-        raise StillRunning("问卷还没答完就超时了",
-                           progress=self.task_state(),
-                           conversation_id=(self.current_conversation() or {}).get(
-                               "conversation_id", ""))
+            return {"picked": picked, "answer": res["answer"], "artifacts": res["artifacts"]}
+        raise StillRunning("问卷还没答完就超时了", progress=self.task_state(),
+                           conversation_id=cid)
 
     def _wait_reply(self, timeout: int = 300, cancel_check=None,
                     start: float = None, on_progress=None) -> dict:
-        """等一轮输出结束，返回 {answer, artifacts}。给「选完选项之后」用。"""
-        if not self.ws:
-            self.connect()
-        start = start or time.time()
-        baseline = self._snapshot_chats()
-        quiet, state, text = 0, {}, ""
-        while time.time() - start < timeout:
-            time.sleep(2)
-            if cancel_check and cancel_check():
-                try:
-                    self.last_stop = self.stop_generation()
-                except Exception as e:
-                    self.last_stop = {"stopped": False, "error": str(e)}
-                raise CancelledError("请求被调用方取消")
-            # 又弹出一个面板（多轮澄清）就停在这儿，交回去让调用方再选
-            again = self.choices()
-            if again and again["choices"]:
-                raise NeedsChoice("又弹出了新的选项面板",
-                                  question=again.get("question", ""),
-                                  choices=again["choices"],
-                                  multi=again.get("multi", False),
-                                  step=again.get("step", ""))
-            # 界面上弹了确认框/提示框，没人点掉任务就永远卡着——别干等到超时
-            dlg = self.blocking_dialog()
-            if dlg:
-                try:
-                    cid = self.current_conversation().get("conversation_id") or ""
-                except Exception:
-                    cid = ""
-                raise BlockedDialog(
-                    "界面上有弹窗挡着：%s" % (dlg.get("text") or "")[:80],
-                    dialog=dlg, conversation_id=cid)
-            state = self.task_state()
-            quiet = 0 if state.get("working") else quiet + 1
-            if on_progress:
-                try:
-                    on_progress(state)
-                except Exception:
-                    pass
-            nodes = self._nodes()
-            if len(nodes) >= 2:
-                text = self._extract_reply(
-                    max(nodes, key=lambda n: n["i"])["t"], "")
-            if quiet >= 3 and text:
-                break
-            if quiet >= 4 and not text:
-                arts = self.collect_artifacts(since_ts=start, baseline=baseline)
-                if arts:
-                    break
-        arts = self.collect_artifacts(since_ts=start, baseline=baseline)
-        self.last_artifacts = arts
-        return {"answer": text, "artifacts": arts, "progress": state}
+        """选完后只等新出现的助手内容，等待到期仍未完成则抛出 StillRunning。"""
+        self._check_cancel(cancel_check)
+        self._resume()
+        if "after_choice" not in self.turn_context:
+            self.turn_context["after_choice"] = turn.baseline(self._nodes())
+        if start is not None:
+            timeout = max(0, start + timeout - time.time())
+        return self._require_done(self._poll_turn(timeout, 2, cancel_check, on_progress))
 
     def task_state(self) -> dict:
         """读界面上的「还在跑吗」。
@@ -1797,9 +1844,11 @@ class DoubaoCDP:
                                  break_visible: brkVis});
         })()""", timeout=8000)
         try:
-            st = json.loads(raw) if raw else {}
-        except Exception:
-            st = {}
+            st = json.loads(raw)
+        except (TypeError, ValueError) as exc:
+            raise CDPError("客户端任务状态读取失败") from exc
+        if not isinstance(st, dict) or "break_visible" not in st:
+            raise CDPError("客户端任务状态不完整")
         # 计时器是最可靠的判据；有些版本在「继续处理任务中」阶段不显示计时器，
         # 但停止按钮还在，这时也算在跑，否则会误判成干完了。
         st["working"] = bool(st.get("timer")) or (
@@ -1812,61 +1861,8 @@ class DoubaoCDP:
 
     def collect_artifacts(self, since_ts: float = 0, limit: int = 20,
                           baseline: dict = None) -> list:
-        """收集本轮任务产出的文件。
-
-        两条来源：
-          1) 右侧面板/文档区元素属性里的绝对路径
-          2) 兜底扫 %USERPROFILE%\\Doubao\\chats\\<今天>\\ 下写过的文件
-              （工作模式确实把产物写在这里，实测 2026-11-25/new-chat-1 下有多个 .md）
-
-        只认白名单后缀 + 必须真实存在 + 修改时间晚于本次任务开始，
-        并且要排除 baseline 里已存在的文件（baseline 是任务开始时的快照，
-        不加这个会把别的会话今天写的文件算进来）。
-        """
-        paths = []
-        try:
-            raw = self.ev(self._ART_JS, timeout=10000)
-            paths = json.loads(raw) if raw else []
-        except Exception:
-            paths = []
-
-        root = self._chats_root()
-        if os.path.isdir(root):
-            for dirpath, _dirs, files in os.walk(root):
-                for fn in files:
-                    paths.append(os.path.join(dirpath, fn))
-
-        out, seen = [], set()
-        for p in paths:
-            p = str(p).replace("\\", "/")
-            if not p.lower().endswith(self._ART_EXT):
-                continue
-            if p in seen:
-                continue
-            local = p.replace("/", os.sep)
-            if not os.path.exists(local):
-                continue
-            try:
-                mt = os.path.getmtime(local)
-                size = os.path.getsize(local)
-            except OSError:
-                continue
-            if since_ts and mt < since_ts - 120:
-                continue
-            if baseline is not None:
-                old = baseline.get(os.path.normcase(local))
-                # 任务开始前就有、而且没被改过 → 不是这轮的产物
-                if old is not None and abs(old - mt) < 1e-6:
-                    continue
-            seen.add(p)
-            out.append({
-                "path": local,
-                "name": os.path.basename(local),
-                "size": size,
-                "mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mt)),
-            })
-        out.sort(key=lambda x: x["mtime"], reverse=True)
-        return out[:limit]
+        """仅把能归属到本任务的文件计为产物。"""
+        return collect_local(self, since_ts=since_ts, limit=limit, baseline=baseline)
 
     def _wait_not_working(self, sec: int = 6) -> bool:
         """等界面不再显示「已处理 X 分」且停止按钮消失——用来验证停止到底成没成"""
@@ -2004,103 +2000,201 @@ class DoubaoCDP:
         return {"stopped": self._wait_not_working(4), "method": "escape",
                 "note": "没认出停止按钮，已发 Esc；是否真的停下以界面为准"}
 
-    def _finish_answer(self, text: str, question: str, start: float) -> str:
-        """剥元信息 + 顺手把产物收集好，放在 self.last_artifacts"""
-        ans = self._extract_reply(text, question)
-        try:
-            self.last_artifacts = self.collect_artifacts(
-                since_ts=start, baseline=self._art_baseline)
-        except Exception:
-            self.last_artifacts = []
-        return ans
+    def _checked_conversation(self, expected=None):
+        conv = self.current_conversation()
+        cid = conv.get("conversation_id") or ""
+        url = conv.get("url")
+        if expected == "" and url and not url.split("?")[0].split("#")[0].rstrip("/").endswith("/chat"):
+            raise CDPError("当前窗口不在新建会话页，已停止发送")
+        if expected is not None and cid != expected:
+            raise CDPError("当前会话已切换，已停止本次操作，请返回目标会话后续等")
+        return conv
 
-    def wait_for_answer(self, conversation_id: str = None, timeout: int = 600,
-                        poll: int = 2, on_progress=None) -> dict:
-        """等会话里正在跑的任务结束，返回结果（不发送任何新消息）。
+    def _save_turn(self):
+        if self.on_turn_update:
+            self.on_turn_update()
 
-        工作模式跑长任务时聊天区可能一直没有正文，所以完成判据是
-        「步骤标签停了 + 有输出」：连续 3 轮不在跑，且出现了新产物或新正文。
-        """
+    def _resume(self, conversation_id=None):
         if not self.ws:
             self.connect()
+        ctx = self.turn_context
+        target = ctx.get("conversation_id") or conversation_id
+        if conversation_id and target != conversation_id:
+            raise CDPError("目标会话与保存的任务不一致")
         if conversation_id:
             self.open_conversation(conversation_id)
+        conv = self._checked_conversation(target)
+        cid = conv.get("conversation_id")
+        if not cid:
+            raise CDPError("当前不是可确认的会话页")
+        ctx["conversation_id"] = cid
+        if "baseline" not in ctx:
+            ctx["baseline"] = self._snapshot_chats()
+        ctx.setdefault("started_at", time.time())
+        self._art_baseline = ctx["baseline"]
+        return cid
+
+    @staticmethod
+    def _check_cancel(cancel_check):
+        if cancel_check and cancel_check():
+            raise CancelledError("请求被调用方取消")
+
+    def _send_once(self, question, cid, cancel_check, snapshot=True):
+        self._check_cancel(cancel_check)
+        self._checked_conversation(cid)
+        before = self._nodes()
+        self._checked_conversation(cid)
+        self.last_artifacts = []
+        self._art_baseline = self._snapshot_chats() if snapshot else {}
+        ctx = self.turn_context
+        for key in ("answer_id", "after_choice", "prior_hashes", "artifact_dirs"):
+            ctx.pop(key, None)
+        ctx.update(turn.baseline(before), baseline=self._art_baseline,
+                   started_at=time.time(), conversation_id=cid, question_id="",
+                   question_hash=turn.fingerprint(question), confirmed=False)
+        self._save_turn()
+        self._check_cancel(cancel_check)
+        self._checked_conversation(cid)
+        self._sending_to = cid
+        self._send_cancel = cancel_check
+        self._enter_attempted = False
         try:
-            conv = self.current_conversation()
-        except Exception:
-            conv = {}
-        baseline = self._snapshot_chats()
-        start = time.time()
-        quiet = 0
-        state = {}
+            self._compose_and_send(question)
+        except CDPError as e:
+            if not self._enter_attempted:
+                raise
+            raise SendUnknown("发送回执中断，消息可能已发出，请先核对会话，勿重复发送", cid) from e
+        finally:
+            self._sending_to = None
+            self._send_cancel = None
 
-        def latest_answer() -> str:
-            # 只有一个节点说明回复还没出（那一个是提问气泡），别把问题当答案
-            nodes = self._nodes()
-            if len(nodes) < 2:
-                return ""
-            return self._extract_reply(max(nodes, key=lambda n: n["i"])["t"], "")
+    @staticmethod
+    def _needs_choice(panel, cid):
+        raise NeedsChoice("需要先回答当前题目", question=panel.get("question", ""),
+                          choices=panel["choices"], conversation_id=cid,
+                          multi=panel.get("multi", False), step=panel.get("step", ""))
 
-        while time.time() - start < timeout:
-            time.sleep(poll)
-            # 任务在反问（选项面板）或界面被弹窗挡住：干等下去也不会有结果，
-            # 提前把状态交回去，别拖到超时
-            panel = self.choices()
-            if panel and panel.get("choices"):
-                raise NeedsChoice(
-                    "工作模式弹出了选项面板，需要先选一个才继续",
-                    question=panel.get("question", ""),
-                    choices=panel["choices"],
-                    conversation_id=conv.get("conversation_id") or "",
-                    multi=panel.get("multi", False),
-                    step=panel.get("step", ""))
-            dlg = self.blocking_dialog()
-            if dlg:
-                raise BlockedDialog(
-                    "界面上有弹窗挡着：%s" % (dlg.get("text") or "")[:80],
-                    dialog=dlg,
-                    conversation_id=conv.get("conversation_id") or "")
-            state = self.task_state()
-            quiet = 0 if state.get("working") else quiet + 1
-            if on_progress:
-                try:
-                    on_progress(state)
-                except Exception:
-                    pass
-            text = latest_answer()
-            if quiet >= 3 and text:
-                arts = self.collect_artifacts(since_ts=start, baseline=baseline)
-                return {
-                    "status": "done",
-                    "answer": self._extract_reply(text, ""),
-                    "artifacts": arts,
-                    "progress": state,
-                    "conversation_id": conv.get("conversation_id"),
-                    "conversation_title": conv.get("title"),
-                    "waited": round(time.time() - start, 1),
-                }
-            if quiet >= 4 and not text:
-                arts = self.collect_artifacts(since_ts=start, baseline=baseline)
-                if arts:
-                    return {
-                        "status": "done",
-                        "answer": "",
-                        "artifacts": arts,
-                        "progress": state,
-                        "conversation_id": conv.get("conversation_id"),
-                        "conversation_title": conv.get("title"),
-                        "waited": round(time.time() - start, 1),
-                    }
-        arts = self.collect_artifacts(since_ts=start, baseline=baseline)
-        return {
-            "status": "running",
-            "answer": "",
-            "artifacts": arts,
-            "progress": state,
-            "conversation_id": conv.get("conversation_id"),
-            "conversation_title": conv.get("title"),
-            "waited": round(time.time() - start, 1),
-        }
+    def _poll_turn(self, timeout, poll, cancel_check, on_progress=None,
+                   settle=0, sending=False, check=None, stable_seconds=15):
+        """所有等待入口共享会话和消息检查。云文件额外使用调用方的正文校验。"""
+        ctx = self.turn_context
+        cid = ctx.get("conversation_id") or ""
+        started = time.time()
+        early = sending and timeout == 0
+        deadline = started + (20 if early else timeout)
+        previous, stable_since, quiet = None, started, 0
+        state, text, visible = {}, "", False
+        observed_cid = cid
+        conv = {}
+        while True:
+            try:
+                conv = self._checked_conversation(observed_cid or None)
+                current = conv.get("conversation_id") or ""
+                observed_cid = current
+                if cancel_check and cancel_check():
+                    if cid and ctx.get("confirmed"):
+                        try:
+                            if turn.observe(ctx, self._nodes())[0]:
+                                self._checked_conversation(cid)
+                                self.last_stop = self.stop_generation()
+                        except Exception as exc:
+                            self.last_stop = {"stopped": False, "error": str(exc)}
+                    raise CancelledError("请求被调用方取消")
+                nodes = self._nodes()
+                panel = self.choices()
+                dialog = self.blocking_dialog()
+                after = self._checked_conversation(current or None)
+                if not current and after.get("conversation_id"):
+                    # 新建页在本次采样中获得了 ID。丢掉跨页样本，重读完整的一帧。
+                    observed_cid = after["conversation_id"]
+                    continue
+            except CancelledError:
+                raise
+            except CDPError as exc:
+                if sending and not ctx.get("confirmed"):
+                    raise SendUnknown("发送后未能核对会话和消息，请勿重复发送", cid) from exc
+                raise
+
+            prior = (ctx.get("question_id"), ctx.get("answer_id"), ctx.get("confirmed"))
+            visible, text = turn.observe(ctx, nodes) if current else (False, "")
+            if visible and not cid:
+                cid = ctx["conversation_id"] = current
+            if prior != (ctx.get("question_id"), ctx.get("answer_id"), ctx.get("confirmed")):
+                self._save_turn()
+            if dialog:
+                raise BlockedDialog("界面上有弹窗挡着：" + (dialog.get("text") or "")[:80],
+                                    dialog=dialog, conversation_id=cid)
+            bound = ctx.get("question_hash") or ctx.get("question_id") or ctx.get("after_choice")
+            if panel and panel.get("choices") and (visible or not bound):
+                self._needs_choice(panel, cid)
+            now = time.time()
+            elapsed = round(now - started, 1)
+            if text != previous:
+                stable_since, previous = now, text
+                quiet = 0
+            if check is not None:
+                if visible and text and check(text):
+                    return dict(ok=True, text=text, reason="", seconds=elapsed)
+                if text and now - stable_since >= stable_seconds:
+                    return dict(ok=False, text=text, reason="stable", seconds=elapsed)
+            elif visible or not sending:
+                state = self.task_state()
+                self._checked_conversation(cid)
+                if on_progress:
+                    try:
+                        on_progress(state)
+                    except Exception:
+                        pass
+                quiet = quiet + 1 if visible and not state.get("working") else 0
+                if early and visible:
+                    break
+                if quiet >= 3 and now - stable_since >= settle:
+                    arts = self._turn_artifacts(cid)
+                    if text.strip() or arts:
+                        # 文件面板和正文不在同一次 CDP 读取内。交付前复核归属和流式尾部。
+                        still_visible, final = turn.observe(ctx, self._nodes())
+                        self._checked_conversation(cid)
+                        if not still_visible or final != text:
+                            quiet, visible, text = 0, False, ""
+                            continue
+                        return dict(status="done", answer=self._extract_reply(text, ""),
+                                    artifacts=arts, progress=state, conversation_id=cid,
+                                    conversation_title=conv.get("title"), waited=elapsed)
+
+            if now >= deadline or (sending and not ctx.get("confirmed") and elapsed >= 20):
+                break
+            time.sleep(min(max(0.1, poll), deadline - now))
+
+        if ctx.get("question_hash") and not (ctx.get("confirmed") or ctx.get("question_id")):
+            raise SendUnknown("未确认本轮新增的提问气泡，请先核对会话，勿重复发送", cid)
+        if check is not None:
+            return dict(ok=False, text=text, reason="timeout", seconds=elapsed)
+        arts = self._turn_artifacts(cid) if visible and not early else []
+        return dict(status="running", answer=text, artifacts=arts, progress=state,
+                    conversation_id=cid, conversation_title=conv.get("title"), waited=elapsed)
+
+    def _turn_artifacts(self, cid):
+        self._checked_conversation(cid)
+        ctx = self.turn_context
+        self.last_artifacts = self.collect_artifacts(
+            since_ts=ctx["started_at"], baseline=ctx["baseline"])
+        self._checked_conversation(cid)
+        return self.last_artifacts
+
+    @staticmethod
+    def _require_done(result):
+        if result["status"] != "done":
+            raise StillRunning("尚未确认任务完成，请使用 doubao_wait 继续等",
+                               progress=result["progress"], artifacts=result["artifacts"],
+                               conversation_id=result["conversation_id"], answer=result["answer"])
+        return result
+
+    def wait_for_answer(self, conversation_id: str = None, timeout: int = 600,
+                        poll: int = 2, on_progress=None, cancel_check=None) -> dict:
+        """只续等已保存的轮次，未指定轮次时跟踪当前会话最后一条用户消息。"""
+        self._check_cancel(cancel_check)
+        self._resume(conversation_id)
+        return self._poll_turn(timeout, poll, cancel_check, on_progress)
 
     # ---------- 核心：发消息 ----------
 
@@ -2144,12 +2238,19 @@ class DoubaoCDP:
             raise CDPError("输入框一直没出现")
 
         # 上一次失败可能把字留在框里，不先清会和这次拼在一起
+        self._check_cancel(self._send_cancel)
+        self._checked_conversation(self._sending_to)
         self._clear_input()
 
         got = 0
         for _ in range(3):
-            self._focus_input()
+            self._checked_conversation(self._sending_to)
+            if self._focus_input() != "ok":
+                time.sleep(0.4)
+                continue
             time.sleep(0.4)
+            self._check_cancel(self._send_cancel)
+            self._checked_conversation(self._sending_to)
             self._call("Input.insertText", {"text": question})
             time.sleep(0.5)
             got = self.ev(f"""(() => {{
@@ -2186,9 +2287,29 @@ class DoubaoCDP:
 
         # 回车前再聚焦一次：新建页加载时焦点经常跑回 body，
         # 那时按 Enter 什么也不会发生（实测文字会一直留在框里）。
-        self._focus_input()
+        if self._focus_input() != "ok":
+            raise CDPError("输入框已失去焦点，已停止发送")
         time.sleep(0.2)
 
+        # 路由加载可能在输入期间补齐旧历史。以按回车前的最后一帧为准。
+        latest = turn.baseline(self._nodes())
+        if self._sending_to and not latest["prior_ids"]:
+            raise CDPError("已有会话的历史消息尚未加载，无法核对发送基线，已停止发送")
+        if latest["prior_ids"] != self.turn_context.get("prior_ids") or (
+                latest.get("prior_hashes") != self.turn_context.get("prior_hashes")):
+            self.turn_context.pop("prior_hashes", None)
+            self.turn_context.update(latest)
+            self._save_turn()
+        self._check_cancel(self._send_cancel)
+        self._checked_conversation(self._sending_to)
+        draft = self.ev(f"""(() => {{
+          const el = {self._INPUT_SEL};
+          if (!el || !el.contains(document.activeElement)) return '';
+          return el.innerText || el.textContent || '';
+        }})()""", timeout=5000)
+        if not draft or turn.fingerprint(draft) != turn.fingerprint(question):
+            raise CDPError("回车前输入框内容或焦点已变化，已停止发送")
+        self._enter_attempted = True
         for t in ("keyDown", "char", "keyUp"):
             self._call("Input.dispatchKeyEvent", {
                 "type": t,
@@ -2201,32 +2322,8 @@ class DoubaoCDP:
             })
             time.sleep(0.12)
 
-        # 回车没发出去就点发送按钮兜底（有文字时它是可见且可用的）
-        time.sleep(0.8)
-        left = self.ev(f"""(() => {{
-          const el = {self._INPUT_SEL};
-          return el ? (el.innerText || '').trim().length : 0;
-        }})()""")
-        if left:
-            pos = self.ev("""(() => {
-              const b = document.querySelector('[data-testid="chat_input_send_button"]');
-              if (!b || b.offsetParent === null) return '';
-              const r = b.getBoundingClientRect();
-              return JSON.stringify({
-                x: Math.round(r.x + r.width / 2),
-                y: Math.round(r.y + r.height / 2)});
-            })()""", timeout=6000)
-            if pos:
-                p = json.loads(pos)
-                for t in ("mouseMoved", "mousePressed", "mouseReleased"):
-                    self._call("Input.dispatchMouseEvent", {
-                        "type": t, "x": p["x"], "y": p["y"],
-                        "button": "left", "clickCount": 1}, timeout=6000)
-                    time.sleep(0.15)
-                time.sleep(0.6)
-
     def _clear_input(self) -> None:
-        """把输入框清空（重发前用）：先全选再退格"""
+        """把输入框清空：先全选再退格"""
         self.ev(f"""(() => {{
           const el = {self._INPUT_SEL};
           if (!el) return 'no-el';
@@ -2255,13 +2352,12 @@ class DoubaoCDP:
         发一条消息并等待回复
 
         question: 要问的内容
-        timeout:  最长等待秒数（豆包处理长任务可能要好几分钟）
+        timeout:  最长等待秒数，0 表示仅确认发送并通过 StillRunning 返回会话。
         wait_settle: 捕获到响应后再等几秒，让流式输出结束
         conversation_id: 指定会话 ID；给了就先切过去再发，
                          不传则在当前会话里发（新会话由豆包自己创建）
         cancel_check: 可选的无参回调，返回 True 表示调用方已取消。
-                      只在等待回复的轮询里检查（每轮 2 秒一次），
-                      不会中断已经开始的那次发送。
+                      发送前和等待回复时检查，已开始的回车事件不会重放。
         mode: 新建时用哪种模式，"work"（办公任务，默认）或 "chat"（对话）。
               给了 conversation_id 就忽略它——既有会话的类型是自带的。
         model: 可选，模型名（如「豆包 2.1 Pro」「DeepSeek V4.1 Flash」「自动」）。
@@ -2275,11 +2371,14 @@ class DoubaoCDP:
         if not self.ws:
             self.connect()
 
+        self._check_cancel(cancel_check)
         # 指定会话：先切过去，再走原来的发送流程
         if conversation_id:
             self.open_conversation(conversation_id)
         elif mode:
             self.ensure_new_page(mode)
+
+        cid = self._checked_conversation(conversation_id or None).get("conversation_id") or ""
 
         # 这几项都是新建页上的胶囊，顺序有讲究：项目会改工作目录，
         # 环境可能换一台机器，权限跟着环境走，模型最后按当前环境再挑。
@@ -2294,167 +2393,15 @@ class DoubaoCDP:
             self.select_model(model)
 
         if files:
+            self._checked_conversation(cid)
             self.last_attachments = self.attach_files(files)
 
-        if cancel_check and cancel_check():
-            raise CancelledError("请求在发送前被取消")
-
-        self.last_artifacts = []
-        # 产物判定的基线：此刻目录里已有的文件都不算这轮的产出
-        try:
-            self._art_baseline = self._snapshot_chats()
-        except Exception:
-            self._art_baseline = {}
-
-        # 1. 不做基线快照了：整段历史在路由切换/重渲染时会被重建，
-        #    data-* 标记和文本快照都会失效（实测切会话时正是这样把旧回答当成了新回答）。
-        #    改为在下面以「本轮提问气泡出现」为锚点，只取它之后的节点。
-
-        # 2. 确认输入框存在
-        # 优先锚定 chat_input_input：工作模式页面上还有文档编辑器，
-        # 全页的 contenteditable 能到几百个，直接取第一个可能抓到隐藏编辑器。
-        has_box = self.ev(f"!!({self._INPUT_SEL})")
-        if not has_box:
+        if not self.ev(f"!!({self._INPUT_SEL})", read_only=True):
             raise CDPError("找不到输入框，客户端界面可能未就绪或是登录页")
-
-        # 3. 输入并回车
-        self._compose_and_send(question)
-
-        # 4. 确认这条真的发出去了：界面上要出现本轮提问气泡。
-        #    没出现多半是焦点丢了（工作模式页上 contenteditable 很多），
-        #    清空重发一次，比直接报错有用。
-        seen_question = False
-        for attempt in range(2):
-            wait = 8 if attempt == 0 else 6
-            deadline = time.time() + wait
-            while time.time() < deadline:
-                time.sleep(0.8)
-                _, seen = self._pick_answer(self._nodes(), question)
-                if seen:
-                    seen_question = True
-                    break
-            if seen_question:
-                break
-            if attempt == 0:
-                self._clear_input()
-                self._compose_and_send(question)
-
-        # 6. 轮询等回复
-        #
-        # 页面结构要点（2026-11-29 实测）：
-        #   [data-testid*="message"] 会命中 message-list 等容器（见 _NODES_JS 注释），
-        #   已改为锚定 message_text_content。
-        #
-        # 判定「本轮回答」的锚点：先找到本轮提问气泡（文本 == 问题），
-        # 只取 DOM 顺序在它之后的节点。这样即使整段历史被重新渲染、
-        # 标记全部丢失，也不会把上一条旧回答当成本轮结果。
-        start = time.time()
-        prev_sig = None
-        stable_rounds = 0
-        quiet_rounds = 0
-        best_text = ""
-
-        while time.time() - start < timeout:
-            time.sleep(2)
-            if cancel_check and cancel_check():
-                # 取消不只是停止等待：顺手把界面上的生成也停掉，
-                # 否则豆包会在后台继续写完，白烧额度
-                try:
-                    self.last_stop = self.stop_generation()
-                except Exception as e:
-                    self.last_stop = {"stopped": False, "error": str(e)}
-                raise CancelledError("请求被调用方取消")
-            text, seen = self._pick_answer(self._nodes(), question)
-            seen_question = seen_question or seen
-            # 它反问澄清时会弹一个选项面板，停在这儿等人选。
-            # 这时候再怎么等都等不到正文，直接把选项交回去。
-            panel = self.choices()
-            if panel and panel.get("choices"):
-                try:
-                    cid = self.current_conversation().get("conversation_id") or ""
-                except Exception:
-                    cid = ""
-                raise NeedsChoice(
-                    "工作模式弹出了选项面板，需要先选一个才继续",
-                    question=panel.get("question", ""),
-                    choices=panel["choices"], conversation_id=cid,
-                    multi=panel.get("multi", False), step=panel.get("step", ""))
-            # 界面被模态弹窗挡住（登录失效、确认框之类）——没人点掉就永远等不到回复
-            dlg = self.blocking_dialog()
-            if dlg:
-                try:
-                    cid = self.current_conversation().get("conversation_id") or ""
-                except Exception:
-                    cid = ""
-                raise BlockedDialog(
-                    "界面上有弹窗挡着：%s" % (dlg.get("text") or "")[:80],
-                    dialog=dlg, conversation_id=cid)
-            # 工作模式跑长任务时，聊天区可以长时间一个字都没有，
-            # 只在右边写文件、中间刷步骤标签。所以要单独看「还在跑吗」。
-            state = self.task_state()
-            quiet_rounds = 0 if state.get("working") else quiet_rounds + 1
-
-            # 把现场进度交出去（服务端会转成 notifications/progress）
-            if on_progress:
-                try:
-                    on_progress(state)
-                except Exception:
-                    pass
-
-            if not text:
-                # 没有正文但任务已经静下来、而且确实写了文件 → 这就是做完了
-                if quiet_rounds >= 3:
-                    arts = []
-                    try:
-                        arts = self.collect_artifacts(
-                            since_ts=start, baseline=self._art_baseline)
-                    except Exception:
-                        arts = []
-                    if arts:
-                        self.last_artifacts = arts
-                        return self._finish_answer("", question, start)
-                continue
-
-            if text == prev_sig:
-                stable_rounds += 1
-            else:
-                stable_rounds = 0
-                prev_sig = text
-                best_text = text
-
-            # 连续 3 轮不变（约 6 秒）→ 这轮输出停了。
-            # 但如果任务还在跑（步骤标签还在刷），这多半只是中间小结，继续等。
-            if stable_rounds >= 3:
-                if state.get("working"):
-                    stable_rounds = 0
-                    continue
-                time.sleep(wait_settle)
-                final, _ = self._pick_answer(self._nodes(), question)
-                return self._finish_answer(final or best_text, question, start)
-
-        # 超时不等于失败：工作模式经常要跑好几分钟，
-        # 把进度、已产出的文件和会话 ID 都带出去，调用方可以接着等
-        arts = []
-        try:
-            arts = self.collect_artifacts(since_ts=start, baseline=self._art_baseline)
-            self.last_artifacts = arts
-        except Exception:
-            arts = []
-        try:
-            state = self.task_state()
-            conv = self.current_conversation()
-            cid = conv.get("conversation_id") or ""
-        except Exception:
-            state, cid = {}, ""
-        if not seen_question:
-            raise CDPError(
-                "发送后未在界面上找到本轮提问气泡，消息可能没有发出去"
-                "（检查输入框焦点、登录态或界面是否被切换）")
-        raise StillRunning(
-            f"等待超时（{timeout} 秒），任务还在跑（{state.get('timer') or '无计时'}）。"
-            f"用 conversation_id 接 doubao_wait 继续等，或调大 timeout",
-            progress=state, artifacts=arts,
-            conversation_id=cid, answer=best_text)
+        self._send_once(question, cid, cancel_check)
+        result = self._poll_turn(timeout, 2, cancel_check, on_progress,
+                                 settle=wait_settle, sending=True)
+        return self._require_done(result)["answer"]
 
     def ask_until(self, question: str, check, timeout: int = 240,
                   poll: float = 2.0, stable_seconds: float = 15.0,
@@ -2475,94 +2422,39 @@ class DoubaoCDP:
         """
         if not self.ws:
             self.connect()
-        start = time.time()
-        self._compose_and_send(question)
-        seen = False
-        resent = False
-        last_text = ""
-        stable_since = None
-        while time.time() - start < timeout:
-            time.sleep(poll)
-            if cancel_check and cancel_check():
-                raise CancelledError("请求被调用方取消")
-            text, seen_now = self._pick_answer(self._nodes(), question)
-            seen = seen or seen_now
-            if not seen and not resent and time.time() - start >= 12:
-                # 和 ask() 同款兜底：发出去十几秒还看不到本轮提问气泡，补发一次
-                resent = True
-                try:
-                    self._clear_input()
-                except Exception:
-                    pass
-                self._compose_and_send(question)
-                continue
-            panel = self.choices()
-            if panel and panel.get("choices"):
-                try:
-                    cid = self.current_conversation().get("conversation_id") or ""
-                except Exception:
-                    cid = ""
-                raise NeedsChoice(
-                    "工作模式弹出了选项面板，需要先选一个才继续",
-                    question=panel.get("question", ""),
-                    choices=panel["choices"], conversation_id=cid,
-                    multi=panel.get("multi", False), step=panel.get("step", ""))
-            dlg = self.blocking_dialog()
-            if dlg:
-                try:
-                    cid = self.current_conversation().get("conversation_id") or ""
-                except Exception:
-                    cid = ""
-                raise BlockedDialog(
-                    "界面上有弹窗挡着：%s" % (dlg.get("text") or "")[:80],
-                    dialog=dlg, conversation_id=cid)
-            if seen and text and check(text):
-                return {"ok": True, "text": text,
-                        "seconds": round(time.time() - start, 1), "reason": ""}
-            if text != last_text:
-                last_text = text
-                stable_since = time.time()
-            elif text and stable_since is not None and \
-                    time.time() - stable_since >= stable_seconds:
-                return {"ok": False, "text": text,
-                        "seconds": round(time.time() - start, 1), "reason": "stable"}
-        return {"ok": False, "text": last_text,
-                "seconds": round(time.time() - start, 1), "reason": "timeout"}
+        cid = self._checked_conversation(self.turn_context.get("conversation_id"))
+        self._send_once(question, cid.get("conversation_id") or "", cancel_check, snapshot=False)
+        return self._poll_turn(timeout, poll, cancel_check, sending=True, check=check,
+                               stable_seconds=stable_seconds)
 
-    _PICK_JS = """
-    const pick = () => {
-      const bad = ['message-list', 'message_action_bar'];
-      const ok = el => bad.indexOf(el.getAttribute('data-testid') || '') < 0;
-      let els = document.querySelectorAll('[data-testid="message_text_content"]');
-      if (!els.length) els = document.querySelectorAll('[data-testid="message_content"]');
-      if (!els.length) els = document.querySelectorAll('[data-testid*="message"]');
-      return Array.from(els).filter(ok);
-    };
-    """
-
-    # 注意：不能用 [data-testid*="message"] 一把抓——它同时命中
-    # message-list（整个会话容器，实测 5000+ 字）、message_action_bar 等。
-    # 优先锚定单条消息正文 message_text_content，缺失时才逐级退化。
     _NODES_JS = """
     (() => {
-      __PICK__
-      const arr = [];
-      pick().forEach((el, i) => {
-        const t = (el.innerText || '').trim();
-        if (!t) return;
-        arr.push({t: t, i: i, len: t.length});
-      });
-      return JSON.stringify(arr);
+      // 保留空的用户气泡和占位块，以免把它们前面的旧回复当作末条。
+      let rows = [...document.querySelectorAll('[data-testid="message_content"]')];
+      if (!rows.length)
+        rows = [...document.querySelectorAll('[data-testid="message_text_content"]')];
+      return JSON.stringify(rows.map((el, i) => {
+        const bubble = el.querySelector('[data-testid="message_text_content"]') ||
+                       (el.matches('[data-testid="message_text_content"]') ? el : null);
+        const t = bubble ? (bubble.innerText || bubble.textContent || '') : '';
+        const owner = el.closest('[data-message-id]');
+        const id = owner ? owner.getAttribute('data-message-id') : '';
+        const role = el.closest('.justify-end') ? 'user' : 'assistant';
+        return {id, role, t, i, len: t.length};
+      }));
     })()
-    """.replace("__PICK__", _PICK_JS)
+    """
 
     def _nodes(self) -> list:
-        """读出当前所有消息节点的文本、位置、是否为本轮新增"""
-        cur = self.ev(self._NODES_JS)
+        """读取有序气泡。读取失败不等同于空白页，不能作发送基线。"""
+        cur = self.ev(self._NODES_JS, read_only=True)
         try:
-            return json.loads(cur) if cur else []
-        except Exception:
-            return []
+            rows = json.loads(cur)
+        except (ValueError, TypeError) as exc:
+            raise CDPError("消息列表读取失败") from exc
+        if not isinstance(rows, list) or not all(isinstance(n, dict) for n in rows):
+            raise CDPError("消息列表格式不正确")
+        return rows
 
     def _read_latest(self) -> str:
         """读当前 DOM 里最后一条消息正文（内部用）"""
@@ -2580,17 +2472,17 @@ class DoubaoCDP:
     def _pick_answer(cls, nodes, question):
         """返回 (回答文本, 是否已看到本轮提问气泡)。
 
-        以「本轮提问气泡」为锚点，只取 DOM 顺序在它之后的节点。
-        整段历史被重渲染、标记丢失时，也不会把旧回答当成本轮结果。
+        兼容旧调用方的纯文本辅助函数，不能判断重复发送。实际发送与续等使用 turn.observe。
         """
         q = cls._norm(question)
         if not q:
             return "", False
 
-        marks = [n for n in nodes if cls._norm(n["t"]) == q]
+        users = [n for n in nodes if n.get("role", "user") == "user"]
+        marks = [n for n in users if cls._norm(n["t"]) == q]
         if not marks:
             # 长问题在界面上可能带少量前缀/后缀，退化为「包含且长度接近」
-            marks = [n for n in nodes
+            marks = [n for n in users
                      if len(q) >= 8 and q in cls._norm(n["t"])
                      and len(cls._norm(n["t"])) <= len(q) + 30]
         if not marks:
@@ -2600,7 +2492,7 @@ class DoubaoCDP:
         # 不再要求长度 > 20：短回答（"收到"）同样是合法结果；
         # 元信息节点已经被 message_text_content 选择器排除。
         after = [n for n in nodes if n["i"] > qi]
-        if not after:
+        if not after or any(n.get("role", "assistant") != "assistant" for n in after):
             return "", True
         return max(after, key=lambda n: n["i"])["t"], True
 
@@ -2613,13 +2505,13 @@ class DoubaoCDP:
         只从末尾往前剥（最多 6 行），不做全文过滤——
         否则正文里恰好以「今天」「昨天」开头的一行会被误删。
         """
-        lines = [l.strip() for l in full_text.split("\n")]
+        lines = full_text.replace("\r\n", "\n").split("\n")
         q = question.strip()
 
         # 去掉开头的元信息（外层容器的「共用时 5 分 7 秒」在头部）与重复提问
         head = 0
         while lines and head < 3:
-            s = lines[0]
+            s = lines[0].strip()
             if not s:
                 lines.pop(0)
                 head += 1
@@ -2633,7 +2525,7 @@ class DoubaoCDP:
         # 再从尾部往前剥（最多 6 行），不碰正文中间的内容
         removed = 0
         while lines and removed < 6:
-            s = lines[-1]
+            s = lines[-1].strip()
             if not s:
                 lines.pop()
                 continue
@@ -2644,8 +2536,7 @@ class DoubaoCDP:
                 continue
             break
 
-        out = [l for l in lines if l]
-        return "\n".join(out).strip() or full_text.strip()
+        return "\n".join(lines).strip("\n") or full_text.strip("\r\n")
 
 
 # ---------- 便捷函数 ----------
