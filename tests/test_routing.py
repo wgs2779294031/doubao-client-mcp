@@ -64,12 +64,23 @@ class RoutingTests(unittest.TestCase):
                 self.assertTrue(result["error"])
 
     def test_ambiguous_or_unknown_menu(self):
-        for models in ([], ["自动", "自动"], ["未知名称"], ["X Pro 高"], ["X Pro\n价格"],
+        for models in ([], ["自动", "自动"], ["未知名称"], ["X Pro 高"], ["X Pro 自动"], ["X Pro\n价格"],
                        [None, {}], "自动"):
             with self.subTest(models=models):
                 self.assertFalse(choose(models)["ok"])
         self.assertEqual(choose(["自动", "自动", MENU[1]])["model"], MENU[1])
         self.assertFalse(choose(MENU, strategy="other")["ok"])
+
+    def test_work_model_with_automatic_reasoning(self):
+        db = cc.DoubaoCDP()
+        db.current_model = Mock(side_effect=["自动", MENU[2] + " 自动", MENU[2] + " 自动"])
+        db._open_model_menu = Mock(return_value=MENU)
+        db._click_rect = Mock(return_value=True)
+        with patch.object(cc, "time", Clock()):
+            result = db.select_model(MENU[2], exact=True)
+            self.assertEqual(result, dict(model=MENU[2], changed=True, before="自动"))
+            self.assertFalse(db.select_model(MENU[2], exact=True)["changed"])
+        db._click_rect.assert_called_once()
 
     def test_stable_version_then_menu_order_preserving_full_names(self):
         names = ["A Pro 限时", "B Pro", "C Pro"]

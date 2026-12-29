@@ -100,7 +100,7 @@ def resume(args, cancel, api):
     return runner.drive(lambda: jobs.get(args["task_id"]))
 
 
-def run(args, cancel, api):
+def run(args, cancel, api, contract=None, parent_id=None, replay_only=False):
     action = args.get("action", "run")
     if action == "list":
         return queue_store.listing(args.get("limit", 30))
@@ -117,14 +117,15 @@ def run(args, cancel, api):
     if args.get("save_inputs") and "tasks" not in args:
         raise api._InputError("保存输入需要提供 tasks")
     q = queue_store.open_queue(key, args.get("tasks"), args.get("save_inputs", False),
-                               read_inputs=action == "run")
+                               read_inputs=action == "run", contract=contract, parent_id=parent_id,
+                               existing_only=replay_only)
     if q.tasks is not None:
         # Validate restored plans too. Never dispatch an old or malformed plan piecemeal.
         api._validate_args("doubao_queue", dict(tasks=q.tasks))
     runner = Runner(api, args.get("timeout", 300), cancel)
     results = []
     state = "staged"
-    more = action == "run"
+    more = action == "run" and not replay_only
     hint = ""
     for i in range(q.count):
         def lookup():
@@ -161,7 +162,7 @@ def run(args, cancel, api):
         state = "done" if done == q.count else "partial"
         if action == "run" and q.inputs_saved:
             q.clear_inputs()
-    elif action != "run":
+    elif action != "run" or replay_only:
         state = next((r["status"] for r in results if r["status"] not in ("done", "queued")),
                      "pending" if finished else state)
     out = dict(ok=state in ("done", "staged", "pending", "running", "awaiting_choice", "dispatching"),

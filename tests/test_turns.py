@@ -185,6 +185,27 @@ class Turns(unittest.TestCase):
         result = db.wait_for_answer("convA", timeout=8)
         self.assertEqual(result["answer"], "原图已就绪")
 
+    def test_standalone_generation_receipt_and_late_delivery(self):
+        note = "本次使用 示例 生成，大约需要 1-3 分钟。视频生成好后，我会主动发送给你。"
+        rows = [user("q"), assistant("a", note)]
+        db = cc.DoubaoCDP()
+        db.ev = Mock(side_effect=lambda *a, **k: json.dumps(rows))
+        self.assertTrue(db._nodes()[-1]["media_pending"])
+        self.assertEqual(cc.turn.generated_answer(rows, "q", "a"), "")
+        rows[-1]["media_card"] = True
+        self.assertFalse(db._nodes()[-1]["media_pending"])
+        self.assertEqual(cc.turn.generated_answer(rows, "q", "a"), "a")
+        rows[-1].update(media_card=False, t="正在生成\n" + note)
+        self.assertTrue(db._nodes()[-1]["media_pending"])
+        rows.append(dict(assistant("final", ""), media=True))
+        self.assertEqual(cc.turn.generated_answer(rows, "q", "a"), "final")
+        self.assertEqual(cc.turn.generated_answer(rows, "other", "a"), "")
+        self.assertEqual(cc.turn.generated_answer(rows, "q", "other"), "")
+        rows.insert(-1, user("q2"))
+        self.assertEqual(cc.turn.generated_answer(rows, "q", "a"), "")
+        rows[-1] = assistant("a3", "请确认后我再开始生成视频。")
+        self.assertFalse(db._nodes()[-1]["media_pending"])
+
     def test_cloud_waits_for_unlock_after_full_payload(self):
         db = self.db
         db.on_send = lambda: db.rows.extend([user("q2"), assistant("a2", "payload")])
@@ -341,6 +362,15 @@ class Turns(unittest.TestCase):
         self.assertTrue(db.history(limit=0)["complete"])
         self.assertFalse(db.history(limit=0, max_chars=1)["complete"])
         db.ev.return_value = json.dumps(dict(sample, sh=200))
+        self.assertFalse(db.history(limit=0)["complete"])
+        sample["items"].append(dict(id="photo", text="", kind="image", top=1))
+        db.ev.return_value = json.dumps(sample)
+        history = db.history(limit=0)
+        self.assertTrue(history["complete"])
+        self.assertEqual((history["with_text"], history["media_only"], history["skipped"]), (1, 1, 0))
+        self.assertEqual(history["messages"][-1]["message_id"], "photo")
+        sample["items"][-1]["kind"] = "other"
+        db.ev.return_value = json.dumps(sample)
         self.assertFalse(db.history(limit=0)["complete"])
 
     def _mock_composer(self, draft="继续", fail_enter=False):

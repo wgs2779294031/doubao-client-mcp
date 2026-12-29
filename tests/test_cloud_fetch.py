@@ -73,6 +73,11 @@ def main():
     raw = b"hello-v116"
     b64 = base64.b64encode(raw).decode()
     case("纯 base64 回复", extract_b64_answer(b64, 16), b64)
+    for language in ("plaintext", "PlainText", "text", "base64", "bash", "shell"):
+        case("界面代码标签 " + language, extract_b64_answer(language + "\n" + b64 + "\n", 16), b64)
+    case("只出现标签时继续等", extract_b64_answer("plaintext\n", 4), "")
+    case("刚好是数据的首行", extract_b64_answer("text\nAAAA", 8), "textAAAA")
+    case("刚好是数据的单行", extract_b64_answer("text", 4), "text")
     case("带换行的 base64 回复",
          extract_b64_answer("aGVsbG8t\n djExNg==\n", 16), b64)
     case("代码块里的 base64",
@@ -122,6 +127,23 @@ def main():
     case("meta 大写 sha 转小写", m["sha256"], sha)
     m = parse_meta("wc: '/tmp/x': No such file or directory")
     case("meta 没文件 → None", (m["size"], m["sha256"]), (None, None))
+
+    stem = "a" * 64
+    target = "/tmp/42 bytes/%s.txt" % stem
+    m = parse_meta("19 %s\n%s  %s" % (target, sha, target))
+    case("meta 文件名含散列不影响校验", m, dict(size=19, sha256=sha))
+    case("meta 仅有 wc 不把文件名当散列", parse_meta("19 " + target), dict(size=19, sha256=None))
+    case("meta 仅有 sha 不把目录名当大小", parse_meta(sha + "  " + target), dict(size=None, sha256=sha))
+    case("meta 文件缺失时路径中的数字无效", parse_meta("wc: " + target + ": No such file"),
+         dict(size=None, sha256=None))
+    case("meta 纯数字散列不算大小", parse_meta("7" * 64 + "  /tmp/x\n0 /tmp/x"),
+         dict(size=0, sha256="7" * 64))
+    case("meta 表格路径与标签分列", parse_meta("| %s | 23 bytes | %s |" % (target, sha)),
+         dict(size=23, sha256=sha))
+    case("meta 相对文件名不算散列", parse_meta("19 " + stem + ".txt"), dict(size=19, sha256=None))
+    case("meta 相对文件名不算大小", parse_meta(sha + "  42 bytes.txt"), dict(size=None, sha256=sha))
+    case("meta 单行标签", parse_meta("42 bytes, SHA256: " + sha), dict(size=42, sha256=sha))
+    case("meta 超长数字不抛错", parse_meta("9" * 5000 + " /tmp/x"), dict(size=None, sha256=None))
 
     # ── parse_list_output ──
     fl = parse_list_output("9200 /tmp/v115/big.txt\n10 /tmp/v115/small.txt\n")

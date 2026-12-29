@@ -1,6 +1,6 @@
 # doubao-client-mcp
 
-> Windows 豆包桌面客户端的非官方 MCP stdio 服务。当前版本 2.1.0，通过本机 CDP 操作真实客户端，支持独立桌面、异步任务、模型对照、附件、来源、媒体和云电脑取回。
+> Windows 豆包桌面客户端的非官方 MCP stdio 服务。当前版本 2.2.0，提供 32 个工具，通过本机 CDP 操作真实客户端，支持独立桌面、异步任务、多模型汇总、来源比对、素材归档和云电脑文件取回。
 
 ## 入口
 
@@ -22,3 +22,5 @@
 4. `doubao_batch` 按顺序提交，`doubao_compare` 每个模型各发一次，`doubao_collect` 按任务号列表收取。区分提交完成与生成完成。`doubao_queue` 按请求号依次派发和收取，`doubao_resume` 按任务号续收。`doubao_route` 按实时菜单给本地建议，发消息时用 `strategy` 或 `preferred`。
 5. 来源按引用卡片、检索参考资料和正文链接分开。设 `expand: false` 保持检索面板折叠状态。用 `doubao_sources` 和 `doubao_media` 针对具体回复读取。只报告实际取回的文件和有证据的来源。
 6. 指定本机路径和上传文件是两种不同授权。云电脑取回会在原会话发送分段查询。只查看用户授权的会话、文件和目录。排障使用 `doubao_doctor` 的精简报告。
+7. `doubao_panel` 和 `doubao_research` 顺序派发多次提问，默认另开普通对话汇总。重复来源只算一次，来源比对不能证明事实。仅取各回答用 `synthesize: false`。
+8. `doubao_assets` 批量生成图片和视频，`doubao_cloud_run` 限云电脑工作与指定文件取回。使用同一请求号和原参数续跑，核对下载清单。遇到 `check_download` 先检查原会话和文件，确认重试才传 `retry_download` 和本次重试编号。
