@@ -441,6 +441,8 @@ for _name in ("doubao_wait", "doubao_choose"):
     _SCHEMAS[_name]["task_id"] = _TID
 _SCHEMAS["doubao_launch"]["isolated"] = {"type": "boolean",
     "description": "默认遵循 MCP 配置。独立用户目录需单独登录，后台桌面始终使用独立目录。"}
+_SCHEMAS["doubao_launch"]["wait_ready"] = {"type": "integer", "minimum": 0, "maximum": 600, "default": 0,
+    "description": "仅限独立后台。端口接通后继续等界面就绪的秒数，默认只等待端口。"}
 _register("doubao_tasks", "列出本机已登记的后台任务，不切换窗口，不读取对话正文。",
           {"limit": {"type": "integer", "default": 30}, "status": {"type": "string"}})
 _register("doubao_task", "读取已保存的任务。refresh 回到原会话收取进度或结果，cancel 尝试停止本轮，"
@@ -632,6 +634,8 @@ def _turn(operation, cid="", restore=False, resume=False, job=None, task_id=""):
                 raise _InputError("任务与会话 ID 不匹配")
             if job.result["status"] in jobs.FINAL:
                 return job.view()
+            if job.result["status"] == "dispatching":
+                return jobs.replay(job)
             if not job.cid or not job.context.get("confirmed"):
                 return dict(job.view(), hint="尚未确认原任务，请核对记录后再决定下一步")
             cid = job.cid
@@ -748,7 +752,7 @@ def tool_doubao_ask(question: str, timeout: int = 300,
                           model=model, files=files, env=env, permission=permission, project=project, **options)
         job, fresh = jobs.reserve(parameters, request_id)
         if not fresh:
-            return job.view()
+            return jobs.replay(job)
     if conversation_id:
         pending = jobs.active(conversation_id)
         saved = load_turn(conversation_id)
@@ -938,8 +942,45 @@ def tool_doubao_status() -> dict:
     return st
 
 
-def tool_doubao_launch(port=None, isolated=None, cancel=None):
-    return instances.launch(port, isolated=isolated, cancel=cancel)
+def tool_doubao_launch(port=None, isolated=None, cancel=None, wait_ready=0):
+    """Optionally wait for the *same* verified instance to finish cold startup."""
+    if wait_ready and not instances.background_desktop():
+        raise _InputError("等待就绪仅用于独立后台桌面，请先设置 --background-desktop")
+    started = instances.launch(port, isolated=isolated, cancel=cancel)
+    if not wait_ready or not started.get("ok"):
+        return started
+    result = dict(started, ok=False, usable=False)
+    result.pop("msg", None)
+    if (started.get("port") != port_number() or not started.get("desktop_verified")
+            or not started.get("isolated")):
+        raise CDPError("后台启动信息与配置不符，已停止")
+    port = started["port"]
+    identity = instances.verified_identity(port)
+    if identity[0] != started.get("pid"):
+        raise CDPError("启动后客户端进程已变化，请重新核验")
+    deadline = time.monotonic() + wait_ready
+    logged_out = 0
+    while True:
+        if cancel and cancel():
+            raise CancelledError("已停止等待就绪，保留已启动的专用实例")
+        status = tool_doubao_status()
+        if instances.verified_identity(port) != identity or status.get("port") != port:
+            raise CDPError("等待期间后台客户端已变化，请重新核验")
+        if cancel and cancel():
+            raise CancelledError("已停止等待就绪，保留已启动的专用实例")
+        result["logged_in"] = status.get("logged_in")
+        if status.get("usable") and status.get("desktop_verified") and result["logged_in"] is True:
+            return dict(result, ok=True, usable=True, status="ready")
+        health = status.get("health") or {}
+        if health.get("dialog") or health.get("options_panel"):
+            return dict(result, status="blocked", error="有对话框或待回答选项，已保留原窗口")
+        logged_out = logged_out + 1 if result["logged_in"] is False and not status.get("loading") else 0
+        if logged_out >= 3:
+            return dict(result, status="login_required", error="专用实例需要登录，请在本机使用 --login")
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return dict(result, status="not_ready", error="等待结束，客户端尚未就绪，请稍后复查")
+        time.sleep(min(1, left))
 
 
 def _message_output(args, cancel, save=False):
@@ -993,6 +1034,10 @@ def tool_doubao_task(task_id, action="get", timeout=8, cancel=None, conversation
     job = jobs.get(task_id)
     if action == "get" or job.result["status"] in jobs.FINAL:
         return job.view()
+    if job.result["status"] == "dispatching":
+        interrupted = jobs.replay(job)
+        if action != "recover":
+            return interrupted
     if action == "recover":
         return _recover_job(job, conversation_id, timeout, cancel)
     if not job.cid or not job.context.get("confirmed"):
@@ -1146,7 +1191,8 @@ DISPATCH = {
     "doubao_wait": lambda a, c=None: tool_doubao_wait(
         a.get("conversation_id", ""), int(a.get("timeout", 600)), c, a.get("task_id", "")),
     "doubao_status": lambda a, c=None: tool_doubao_status(),
-    "doubao_launch": lambda a, c=None: tool_doubao_launch(port_number(a.get("port")), a.get("isolated"), c),
+    "doubao_launch": lambda a, c=None: tool_doubao_launch(port_number(a.get("port")), a.get("isolated"), c,
+                                                          a.get("wait_ready", 0)),
     "doubao_tasks": lambda a, c=None: jobs.listing(a.get("limit",30),a.get("status","")),
     "doubao_task": lambda a, c=None: tool_doubao_task(a.get("task_id",""),a.get("action","get"),
                                                     int(a.get("timeout",8)), c, a.get("conversation_id","")),
@@ -1230,13 +1276,13 @@ class Progress:
                              else min_interval)
         self._last = 0.0
         self._last_value = -1
-        self.started = time.time()
+        self.started = time.monotonic()
 
     def update(self, seconds=None, message: str = "") -> bool:
         """发一条进度；返回是否真的发了（没 token / 被节流都返回 False）"""
         if self.token is None:
             return False
-        now = time.time()
+        now = time.monotonic()
         if now - self._last < self.min_interval:
             return False
         self._last = now
@@ -1469,6 +1515,8 @@ def cli():
     actions.add_argument("--version", action="version", version=SERVER_VERSION)
     actions.add_argument("--login", action="store_true",
                          help="本机专用实例首次登录，打开一个登录窗口，确认后切回独立桌面")
+    actions.add_argument("--ensure-background", action="store_true",
+                         help="按需启动或复用专用后台，等待登录和输入区就绪，绝不自动打开登录窗口")
     actions.add_argument("--stop-background", action="store_true",
                          help="仅请求空闲的专用后台实例正常退出，不操作主实例")
     parser.add_argument("--background-desktop", action="store_true",
@@ -1481,12 +1529,13 @@ def cli():
     options = parser.parse_args()
     if options.call is None and (options.args is not None or options.args_file is not None):
         parser.exit(2, "--args 或 --args-file 需要与 --call 一起使用\n")
-    if options.background_desktop:
+    if options.background_desktop or options.ensure_background:
         os.environ["DOUBAO_DESKTOP"] = "background"
-    if options.login or options.stop_background:
+    if options.login or options.stop_background or options.ensure_background:
         from . import lifecycle
         try:
-            out = lifecycle.manage(options.login)
+            out = (_invoke("doubao_launch", {"wait_ready": 60}) if options.ensure_background
+                   else lifecycle.manage(options.login))
         except Exception as exc:
             out = {"ok": False, "error": _error_text(exc)}
         print(json.dumps(out, ensure_ascii=False, indent=2), flush=True)

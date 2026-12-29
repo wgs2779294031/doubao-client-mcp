@@ -78,9 +78,8 @@ def window_lock(port, cancel=None):
     with path.open("a+b") as handle:
         if os.name == "nt":
             import msvcrt
-            if not handle.tell():
-                handle.write(b"\0")
-                handle.flush()
+            # Windows can lock a range beyond EOF. Never write byte zero
+            # before locking: another process may already own that range.
             handle.seek(0)
             def acquire():
                 msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
@@ -98,4 +97,8 @@ def window_lock(port, cancel=None):
                 if e.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
                     raise
                 time.sleep(0.1)
+        if os.name == "nt" and not os.fstat(handle.fileno()).st_size:
+            # Keep compatibility with clients expecting a one-byte file.
+            handle.write(b"\0")
+            handle.flush()
         yield

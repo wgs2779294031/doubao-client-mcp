@@ -24,11 +24,12 @@ def _store():
 
 def _read(row):
     return Job(row["id"], row["client_key"], json.loads(row["context"]),
-               json.loads(row["result"]))
+               json.loads(row["result"]), row["updated"])
 
 
 class Job:
-    def __init__(self, handle, key, context, result):
+    def __init__(self, handle, key, context, result, updated):
+        self._updated = updated
         self.id = handle
         self.key = key
         self.context = context
@@ -45,21 +46,42 @@ class Job:
         return out
 
     def update(self, context, result=None):
-        self.context = context
-        if result is not None:
-            self.result = result
-        elif context.get("confirmed") and self.result.get("status") == "dispatching":
-            self.result = dict(ok=True, status="running")
-        status = self.result["status"]
+        if result is None:
+            result = self.result
+            if context.get("confirmed") and result["status"] == "dispatching":
+                result = dict(ok=True, status="running")
+        status = result["status"]
         if status in FINAL:
-            self.context = {k: context[k] for k in ("conversation_id", "question_id", "answer_id")
-                            if context.get(k)}
+            context = {k: context[k] for k in ("conversation_id", "question_id", "answer_id")
+                       if context.get(k)}
+        cid = context.get("conversation_id") or result.get("conversation_id", "")
+        # Use the existing timestamp as a revision even on coarse clocks.
+        # A stale callback must never resurrect a finished or forgotten job.
+        updated = max(time.time(), self._updated + 0.000001)
         with _store() as db:
-            db.execute("UPDATE jobs SET updated=?,cid=?,status=?,context=?,result=? "
-                       "WHERE id=? AND port=?", (time.time(), self.cid, status,
-                       json.dumps(self.context, ensure_ascii=False),
-                       json.dumps(self.result, ensure_ascii=False), self.id, port_number()))
+            changed = db.execute(
+                "UPDATE jobs SET updated=?,cid=?,status=?,context=?,result=? "
+                "WHERE id=? AND port=? AND updated=? AND status NOT IN ('done','failed','cancelled')",
+                (updated, cid, status, json.dumps(context, ensure_ascii=False),
+                 json.dumps(result, ensure_ascii=False), self.id, port_number(), self._updated))
+            if not changed.rowcount:
+                raise RuntimeError("任务状态已变化，请重新读取任务")
+        self.context, self.result, self._updated = context, result, updated
         return self.view()
+
+
+def replay(job):
+    """Only after acquiring the window lock and finding an existing request.
+
+    No sender can still own the window. A crash could have interrupted the
+    receipt after a click, so never submit again or report a successful send.
+    Unlocked cache reads must not perform this transition.
+    """
+    if job.result["status"] == "dispatching":
+        return job.update(job.context, dict(
+            ok=False, status="send_unknown",
+            hint="上次派发中断，未确认是否发送。请先核对原会话，勿重复发送"))
+    return job.view()
 
 
 def reserve(arguments, request_id=""):
@@ -67,7 +89,7 @@ def reserve(arguments, request_id=""):
     digest = hashlib.sha256(json.dumps(arguments, sort_keys=True).encode("utf8")).hexdigest()
     key = request_id or None
     now = time.time()
-    job = Job(uuid.uuid4().hex, key, {}, dict(ok=True, status="dispatching"))
+    job = Job(uuid.uuid4().hex, key, {}, dict(ok=True, status="dispatching"), now)
     with _store() as db:
         inserted = db.execute("INSERT OR IGNORE INTO jobs VALUES(?,?,?,?,?,?,?,?,?,?)",
                               (job.id, port_number(), key, digest, now, now, "", "dispatching",
@@ -120,7 +142,8 @@ def has_unfinished():
 def forget(task_id):
     """Delete one local record only. No action on the Doubao account."""
     with _store() as db:
-        row = db.execute("SELECT cid,context FROM jobs WHERE port=? AND id=?",
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT cid FROM jobs WHERE port=? AND id=?",
                          (port_number(),task_id)).fetchone()
         if row and row["cid"]:
             pending = db.execute("SELECT context FROM turns WHERE port=? AND cid=?",

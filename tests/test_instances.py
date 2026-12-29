@@ -113,7 +113,7 @@ class Instances(unittest.TestCase):
             profile = self.root / "profiles" / "9444"
             flags = ["--remote-debugging-port=9444", f"--user-data-dir={profile}"]
             owner = (17, self.exe, flags)
-            self.listener.side_effect = [None, owner, owner]
+            self.listener.side_effect = [None, None, owner, owner]
             result = ins.launch()
             self.assertTrue(result["ok"] and result["isolated"] and result["desktop_verified"])
             self.assertEqual((result["port"], result["desktop"]), (9444, "background"))
@@ -138,7 +138,7 @@ class Instances(unittest.TestCase):
         self.ready.assert_not_called()
 
     def test_background_cannot_adopt_another_process(self):
-        self.listener.side_effect = [None, self.owner]
+        self.listener.side_effect = [None, None, self.owner]
         with patch.dict(os.environ, DOUBAO_DESKTOP="background"), \
                 patch.object(ins, "_unused_profile"), \
                 patch.object(ins.desktop, "spawn", return_value=nullcontext(42)), \
@@ -214,6 +214,96 @@ class Instances(unittest.TestCase):
         self.assertTrue(ins._update_pending(exe, self.profile))
         os.utime(staged, (999999940, 999999940))
         self.assertFalse(ins._update_pending(exe, self.profile))
+
+    def test_manifest_version_takes_precedence_over_timestamp(self):
+        exe = self.root / "app" / "Doubao.exe"
+        staged = self.root / "update" / "Doubao.exe"
+        for image in (exe, staged):
+            image.parent.mkdir()
+            image.touch()
+        os.utime(exe, (1000000000, 1000000000))
+        (exe.parent / "manifest.json").write_bytes(b'{"version":"2.43.9"}')
+        manifest = staged.parent / "manifest.json"
+        self.assertTrue(ins._update_pending(exe, self.profile))  # one side missing
+        for version, age, blocked in (("2.43.10", -60, True), ("2.43.8", 60, False),
+                                      ("2.43.9.0", 60, True), ("2.43.9", -60, False),
+                                      ("unknown", -60, True), (None, -60, True)):
+            with self.subTest(version=version):
+                manifest.write_bytes(json.dumps({"version": version}).encode())
+                os.utime(staged, (1000000000, 1000000000 + age))
+                self.assertEqual(ins._update_pending(exe, self.profile), blocked)
+
+    def test_unknown_update_record_and_redirects(self):
+        self.profile.mkdir(parents=True)
+        marker = self.profile / "saman_update_info"
+        for obj in ({}, {"new_schema": True}, {"vulcan_update_is_running": None},
+                    {"vulcan_update_is_running": 0},
+                    {"vulcan_update_latest_version_install_path": []}):
+            marker.write_bytes(json.dumps(obj).encode())
+            self.assertTrue(ins._update_pending(self.exe, self.profile))
+        marker.write_bytes(b'{"vulcan_update_is_running":false,"vulcan_update_release_note":"old"}')
+        self.assertFalse(ins._update_pending(self.exe, self.profile))
+        app = self.root / "app" / "Doubao.exe"
+        staged = self.root / "update"
+        staged.mkdir()
+        (staged / "Doubao.exe").touch()
+        original = Path.lstat
+        for redirected in (marker, staged, staged / "Doubao.exe", staged / "manifest.json"):
+            def info(path):
+                if path == redirected:
+                    return Mock(st_mode=0o100644, st_file_attributes=0x400)
+                return original(path)
+            with patch.object(Path, "lstat", info), patch.object(Path, "open") as opened:
+                self.assertTrue(ins._update_pending(self.exe if redirected == marker else app, self.profile))
+                opened.assert_not_called()
+
+    def test_active_updater_and_competing_startup(self):
+        exe = self.root / "Application" / "app" / "Doubao.exe"
+        exe.parent.mkdir(parents=True)
+        exe.touch()
+        local = self.root / "local"
+        with patch.dict(os.environ, DOUBAO_DESKTOP="background", SystemRoot="fixture",
+                        LOCALAPPDATA=str(local)), patch.object(ins.subprocess, "run") as run, \
+                patch.object(ins, "_argv") as argv, patch.object(ins.desktop, "spawn") as spawn:
+            for folder in (exe.parent.parent, exe.parent.parent / "update",
+                           self.profile / "update_data", local / "Doubao" / "User Data" / "update_data"):
+                run.return_value.stdout = json.dumps([{"updater": str(folder / "update.exe")}]).encode()
+                result = ins.launch(executable=exe)
+                self.assertFalse(result["ok"])
+                self.assertIn("更新程序", result["error"])
+            argv.assert_not_called()
+            junction = local / "Doubao" / "User Data"
+            redirected = self.root / "redirected"
+            original = Path.resolve
+            def resolve(path):
+                return redirected if path == junction else original(path)
+            with patch.object(Path, "resolve", resolve):
+                for folder in (redirected, self.root / "other"):
+                    updater = folder / "update_data" / "update.exe"
+                    run.return_value.stdout = json.dumps([{"updater": str(updater)}]).encode()
+                    if folder == redirected:
+                        with self.assertRaisesRegex(ins.CDPError, "更新程序"):
+                            ins._unused_profile(exe, self.profile)
+                    else:
+                        ins._unused_profile(exe, self.profile)
+            run.return_value.stdout = json.dumps([{"updater": str(self.root / "Application2" / "update.exe")}]).encode()
+            ins._unused_profile(exe, self.profile)
+            run.return_value.stdout = json.dumps([{"exe": str(exe), "command": "fixture"}]).encode()
+            for args in (["--remote-debugging-port=9333"], ["--remote-debugging-port", "9333"]):
+                argv.return_value = [str(exe), *args]
+                self.assertIn("调试端口", ins.launch(executable=exe)["error"])
+            run.return_value.stdout = b"[]"
+            self.listener.side_effect = [None, self.owner]
+            self.assertIn("端口发生变化", ins.launch(executable=exe)["error"])
+            self.listener.side_effect = None
+            def swap(*args, **kwargs):
+                os.utime(exe, (1000000000, 1000000000))
+                return Mock(stdout=b"[]")
+            run.side_effect = swap
+            self.assertIn("程序发生变化", ins.launch(executable=exe)["error"])
+            spawn.assert_not_called()
+            self.spawn.assert_not_called()
+            self.ready.assert_not_called()
 
     def test_background_no_fallback(self):
         with patch.dict(os.environ, DOUBAO_DESKTOP="background"), \

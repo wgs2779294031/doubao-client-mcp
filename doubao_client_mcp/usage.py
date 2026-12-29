@@ -38,9 +38,10 @@ def _model_label(model):
 
 @contextlib.contextmanager
 def _db():
-    # Separate file and a short busy timeout: failed statistics must not break a tool call.
+    # Allow competing hosts time to commit on slow disks. This separate
+    # database never holds the window lock, and failures remain non-fatal.
     with _LOCK:
-        db = sqlite3.connect(str(runtime.state_dir() / "usage.sqlite3"), timeout=0.5)
+        db = sqlite3.connect(str(runtime.state_dir() / "usage.sqlite3"), timeout=3)
         try:
             with db:
                 db.execute("""CREATE TABLE IF NOT EXISTS usage (
