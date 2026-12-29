@@ -105,20 +105,53 @@ python -m doubao_client_mcp --call doubao_wait --args-file .\wait.json
 | `running` | 保留 `task_id` 或 `conversation_id`，用 `doubao_wait` 继续等。确认发送后不需要再提问 |
 | `dispatching` 或 `send_unknown` | 先核对原会话。有任务号时用 `doubao_task` 的 `recover` 并指定原会话 ID。无法确认时不会自动补发 |
 | `awaiting_choice` | 给用户展示选项。用原任务号和 `panel_id` 调 `doubao_choose`，多选用 `choices` |
-| `blocked` | 检查客户端对话框或授权提示，处理后再继续。工具不会代替用户确认 |
+| `blocked` | 检查客户端对话框或授权提示，处理后再继续。若发送尚未确认，用 `doubao_task` 的 `recover` 指定原会话核对。工具不会代替用户确认 |
 | `submitted` 或 `partial` | 逐项检查 `results` 和 `remaining`。提交成功只表示派发完成 |
 | `failed`、`error` 或 `cancelled` | 先看 `error`、`hint` 与原会话，再决定是否另建任务 |
 
 同一端口串行操作界面，多个会话可以同时在豆包里生成。任务不会由额外的常驻进程轮询。MCP 的取消通知中断本次等待，已发送的消息仍在豆包里。需要停止生成时使用 `doubao_task` 的 `cancel`，并核对 `stopped`。
 
-## 25 个工具
+## 顺序执行一组任务
+
+`doubao_queue` 可以按顺序逐项发送、收取答案，任何时候都能用同一个 `request_id` 接着跑。下面两项默认各开一个新对话。
+
+```json
+{
+  "request_id": "trip-test-01",
+  "tasks": [
+    {"question": "列出外出写生要带的三件物品。", "mode": "chat", "strategy": "fast"},
+    {"question": "想出两个适合速写的街景。", "mode": "chat"}
+  ],
+  "timeout": 180
+}
+```
+
+把 JSON 存成 `tasks.json`，运行 `doubao-client-mcp --background-desktop --call doubao_queue --args-file tasks.json`。队列中每项沿用 `doubao_ask` 的业务参数，统一使用外层请求号和时间预算。预算到期时已开始的客户端操作可能稍后返回。服务不在两次调用之间自行派发。
+
+| 操作 | 用法 |
+| --- | --- |
+| `stage` | 登记编号和任务摘要，暂不发消息 |
+| `run`（默认） | 顺序发送并收取，重试使用同一请求号和原列表。已完成项直接返回缓存 |
+| `list`、`get` | 列出本机队列，或按 `request_id` 读取该队列的回执。两者均不连接豆包 |
+| `forget` | 只清除队列映射和保存的参数。保留子任务和豆包会话。再次提交相同请求号会新建队列 |
+
+遇到 `inputs_required` 请带上原任务列表。默认只记摘要和回执。需要重启后只凭编号接着发时，显式传 `save_inputs: true`，Windows 会用当前用户的 DPAPI 加密暂存参数。全部任务结束并收齐或清除队列时删除库中的密文。请保护本地目录和外部备份。附件只保存路径，派发时读取文件，期间请勿替换文件。回答、会话标识和任务回执仍按原有规则保存在本机。
+
+队列遇到待选项、弹窗或送达不明时暂停。先按上表处理子任务，再续跑。仅在你希望跳过已明确失败或已取消的任务时传 `continue_on_error: true`。不要提前删除子任务回执。单项可用 `doubao_resume` 加 `task_id` 自动续收。已完成的从本机取，已确认发送的可以在独立后台按需恢复，读取异常最多额外复查一次。它不会补发原问题。
+
+## 模型选择和空闲退出
+
+- 用 `doubao_route` 查看当前菜单下的建议模型及理由。只读菜单，不发问题。普通对话可能只提供“快速”和“专家”，工作任务菜单可能列出具体模型。发送时在 `doubao_ask` 或队列项里传 `strategy`，可选 `auto`、`fast`、`reasoning`、`code`、`research`、`balanced`。这些是基于本地文字和菜单标签的建议，不能保证模型能力、价格或联网。设置 `preferred` 可限定有序模型全名列表，无法唯一匹配时停止。显式 `model` 与策略互斥。不设置时保持原有选模方式。
+- 需要节省内存时，可为 Windows 后台 MCP 服务添加 `--background-desktop --idle-seconds 1800`，或单次检查 `--release-if-idle 1800`。默认不开启。计时从最近一次后台操作或首次核验开始，按专用进程跨宿主共享。检查只在服务运行时进行，遇到草稿、附件、弹窗、升级风险、未收取任务或归属不确定时保留实例。正常退出后可按需重新启动。不会安装系统服务或计划任务。
+
+## 28 个工具
 
 | 用途 | 工具 |
 | --- | --- |
 | 启动和诊断 | `doubao_launch`、`doubao_status`、`doubao_doctor` |
 | 对话、附件、续等与回答选项 | `doubao_ask`、`doubao_ask_file`、`doubao_wait`、`doubao_choose` |
-| 查看任务和调度 | `doubao_task`、`doubao_tasks`、`doubao_batch`、`doubao_collect`、`doubao_compare` |
-| 必要时切换页面读取模型、工作台和技能 | `doubao_models`、`doubao_library`、`doubao_capabilities` |
+| 查看任务和调度 | `doubao_task`、`doubao_tasks`、`doubao_batch`、`doubao_collect`、`doubao_compare`、`doubao_queue`、`doubao_resume` |
+| 必要时切换页面读取模型、工作台和技能 | `doubao_models`、`doubao_route`、`doubao_library`、`doubao_capabilities` |
 | 当前会话、侧栏、消息和历史 | `doubao_conversation`、`doubao_conversations`、`doubao_messages`、`doubao_search`、`doubao_export` |
 | 来源与媒体 | `doubao_sources`、`doubao_media` |
 | 云电脑文件 | `doubao_cloud_get`、`doubao_cloud_cache_clear` |

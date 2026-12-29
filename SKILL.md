@@ -31,7 +31,9 @@ description: 通过本机豆包桌面客户端执行用户指定的对话、工�
 同一操作重试使用原请求号及相同业务参数。换问题、模型或附件时使用新请求号。保存 `task_id`、`conversation_id`、`question_id` 和 `answer_id`，不要按会话标题猜测。
 
 - `done` 时检查答案和已证实的文件。保留 Markdown 缩进、段落和代码块。
-- `running` 时使用 `doubao_wait` 或 `doubao_task` 的 `refresh`。只查本地回执用 `get`。列出回执用 `doubao_tasks`。
+- `running` 时按任务号使用 `doubao_resume` 自动续收，或用 `doubao_wait`。只查本地回执用 `doubao_task` 的 `get`。列出回执用 `doubao_tasks`。
+- 多项顺序发送和收取用 `doubao_queue`。保持原批次的 `request_id` 和任务列表。遇到 `inputs_required` 重新提供原列表，不另建队列。默认不保存原问题，确需跨进程凭编号续发时才显式用 `save_inputs` 加密保留待发参数。`forget` 会释放队列请求号。
+- 按问题推荐模型可先用 `doubao_route`，发送时显式给 `strategy` 或有序全名 `preferred`。根据回执核对实际选择，研究策略不会自动联网。
 - `send_unknown` 或未确认的 `dispatching` 需要先核对原会话。提供原 `task_id`、已确认的 `conversation_id` 与 `action: "recover"` 尝试找回。不能根据超时自动重发。
 - `awaiting_choice` 时给用户展示原始选项，按其选择发送 `doubao_choose`，带上 `panel_id` 与任务号或会话号。单选用 `choice`，多选用 `choices`。
 - `blocked` 时说明需要处理的客户端提示。不要自动安装技能、提权或选择授权选项。

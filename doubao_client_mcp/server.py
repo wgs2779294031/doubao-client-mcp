@@ -23,6 +23,8 @@ import hashlib
 import threading
 import argparse
 
+from contextlib import contextmanager
+
 from .validation import validate
 from . import diagnostics
 from concurrent.futures import ThreadPoolExecutor
@@ -43,6 +45,7 @@ from .cloud_fetch import CloudFetchError
 from .cloud_transfer import transfer
 from . import jobs, turn, instances, rich, cloud_cache, usage, history_search, capabilities
 from .runtime import load_turn, save_turn, window_lock, port_number
+from . import idle, queue_store, queueing, routing
 
 # Only legacy versions use initialize. Modern requests negotiate per request.
 SUPPORTED_PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
@@ -527,11 +530,35 @@ _SCHEMAS["doubao_ask_file"]["question"]["minLength"] = 1
 _SCHEMAS["doubao_ask_file"]["path"]["minLength"] = 1
 _SCHEMAS["doubao_ask"]["files"]["items"]["minLength"] = 1
 _SCHEMAS["doubao_cloud_get"]["max_bytes"]["minimum"] = 1
+_ROUTE = {
+    "strategy": {"type": "string", "enum": list(routing.STRATEGIES),
+                 "description": "按实时菜单标签选模。auto 在本地分析问题，未指定时沿用原模型。"},
+    "preferred": {"type": "array", "items": {"type": "string", "minLength": 1},
+                  "minItems": 1, "uniqueItems": True, "description": "有序模型全名名单，全部不匹配就停止"}
+}
+_SCHEMAS["doubao_ask"].update(_ROUTE)
+_register("doubao_route", "根据当前模型菜单给出本地选模建议。不会发送问题、切换模型或启用联网。",
+          dict(_ROUTE, question={"type": "string"}))
+_QUEUE_ITEM = {"type": "object", "additionalProperties": False, "required": ["question"],
+               "properties": {k: v for k, v in _SCHEMAS["doubao_ask"].items()
+                              if k not in ("request_id", "background", "timeout")}}
+_BUDGET = {"type": "integer", "minimum": 1, "default": 300,
+           "description": "本次调度预算秒数。正在执行的单次客户端操作可能稍后完成"}
+_register("doubao_queue", "按 request_id 登记、逐项派发和收取。run 续跑，stage 只登记，get/list 只查本机，"
+          "forget 仅忘记队列映射，保留子任务。默认不保存问题，未发完时请附原 tasks 续跑。",
+          {"action": {"type": "string", "enum": ["run", "stage", "get", "list", "forget"], "default": "run"},
+           "request_id": _REQUEST, "tasks": {"type": "array", "minItems": 1, "items": _QUEUE_ITEM},
+           "limit": {"type": "integer", "minimum": 1, "default": 30}, "timeout": _BUDGET,
+           "continue_on_error": {"type": "boolean", "default": False},
+           "save_inputs": {"type": "boolean", "default": False,
+                           "description": "用 Windows 当前用户 DPAPI 加密保存待执行参数，完成后清除"}})
+_register("doubao_resume", "按任务号自动续收。只对已确认的任务恢复读取，专用后台未启动时按需拉起。"
+          "不会重发原问题或替人选择。", {"task_id": _TID, "timeout": _BUDGET}, ["task_id"])
 INPUT_SCHEMAS = {item["name"]: item["inputSchema"] for item in TOOLS}
 for _schema in INPUT_SCHEMAS.values():
     _schema["additionalProperties"] = False
     if "timeout" in _schema["properties"]:
-        _schema["properties"]["timeout"]["minimum"] = 0
+        _schema["properties"]["timeout"].setdefault("minimum", 0)
 _SCHEMAS["doubao_batch"]["tasks"]["items"]["additionalProperties"] = False
 
 
@@ -545,11 +572,17 @@ def _validate_args(name, args):
     except ValueError as exc:
         # validate reports schema field names and indices, never the input values.
         raise _InputError(str(exc)) from None
+    tasks = args.get("tasks", []) if name in ("doubao_batch", "doubao_queue") else []
+    for item in [args, *tasks]:
+        if "model" in item and item["model"] and any(k in item for k in _ROUTE):
+            raise _InputError("显式模型与选模策略不能同时指定")
+        if re.fullmatch(r"q:[0-9a-f]{32}:[0-9]+", item.get("request_id", "")):
+            raise _InputError("这是队列内部请求号，请用队列的原 request_id 续跑")
 
 
 def _error_text(exc):
     """Keep actionable tool errors, never echo arbitrary library or OS messages."""
-    if isinstance(exc, (_InputError, CDPError, CloudFetchError)):
+    if isinstance(exc, (_InputError, CDPError, CloudFetchError, queue_store.QueueError)):
         return str(exc)
     if isinstance(exc, OSError):
         return "系统操作失败，请检查文件、权限或客户端连接"
@@ -578,7 +611,9 @@ def _doctor(args, cancel):
 
 def client():
     port = port_number()
-    return DoubaoCDP() if port == DEFAULT_CDP_PORT else DoubaoCDP(port=port)
+    db = DoubaoCDP() if port == DEFAULT_CDP_PORT else DoubaoCDP(port=port)
+    db.stop_on_cancel = False
+    return db
 
 
 def _shot_note() -> dict:
@@ -639,6 +674,7 @@ def _turn(operation, cid="", restore=False, resume=False, job=None, task_id=""):
             if not job.cid or not job.context.get("confirmed"):
                 return dict(job.view(), hint="尚未确认原任务，请核对记录后再决定下一步")
             cid = job.cid
+            restore = restore or bool(job.context.get("restore"))
         with client() as db:
             previous = (db.current_conversation().get("conversation_id") if restore else "")
             if resume and not cid:
@@ -648,6 +684,8 @@ def _turn(operation, cid="", restore=False, resume=False, job=None, task_id=""):
             ctx = job.context if job else load_turn(cid) if resume else {}
             if not resume:
                 ctx["managed_send"] = True
+                if restore:
+                    ctx["restore"] = True
             elif not ctx:
                 ctx["observed_only"] = True
             if job:
@@ -691,7 +729,7 @@ def _turn(operation, cid="", restore=False, resume=False, job=None, task_id=""):
                 result["artifact_dir"] = dirs.pop() if len(dirs) == 1 else None
                 if not job:
                     save_turn(context, done=result["status"] == "done")
-                for field in ("question_id", "answer_id", "model", "capabilities", "env"):
+                for field in ("question_id", "answer_id", "model", "capabilities", "env", "routing"):
                     if context.get(field):
                         result[field] = context[field]
                 if result["status"] == "done" and result.get("answer_id"):
@@ -908,6 +946,11 @@ def tool_doubao_models() -> dict:
         return {"ok": False, "error": _error_text(e), "hint": _hint(), **_shot_note()}
 
 
+def _route(args, cancel):
+    with client() as db:
+        return routing.choose(db.list_models(), **args)
+
+
 def tool_doubao_status() -> dict:
     st = client().status()
     st["client_exe_exists"] = os.path.exists(CLIENT_EXE)
@@ -1007,7 +1050,8 @@ def _recover_job(job, cid, timeout, cancel):
     """Match an uncertain receipt to an explicit conversation. Never send again."""
     if not cid or (job.cid and job.cid != cid):
         raise _InputError("恢复需要明确指定原任务会话，且不能与已知 ID 冲突")
-    if job.result["status"] not in ("dispatching", "send_unknown") or not job.context.get("question_hash"):
+    if (job.result["status"] not in ("dispatching", "send_unknown", "blocked")
+            or job.context.get("confirmed") or not job.context.get("question_hash")):
         return dict(job.view(), hint="没有待核对的发送记录")
     pending = jobs.active(cid)
     if (pending and pending.id != job.id) or load_turn(cid).get("managed_send"):
@@ -1155,6 +1199,9 @@ def _hint() -> str:
 
 
 DISPATCH = {
+    "doubao_route": _route,
+    "doubao_queue": lambda a, c=None: queueing.run(a, c, sys.modules[__name__]),
+    "doubao_resume": lambda a, c=None: queueing.resume(a, c, sys.modules[__name__]),
     "doubao_doctor": _doctor,
     "doubao_ask": lambda a, c=None: tool_doubao_ask(
         a.get("question", ""), int(a.get("timeout", 300)),
@@ -1162,7 +1209,7 @@ DISPATCH = {
         a.get("model", ""), a.get("files") or [],
         a.get("env", ""), a.get("permission", ""), a.get("project", ""),
         bool(a.get("restore", False)), a.get("background", False), a.get("request_id", ""),
-        **{k: a[k] for k in _ABILITY if k in a}),
+        **{k: a[k] for k in (*_ABILITY, *_ROUTE) if k in a}),
     "doubao_ask_file": lambda a, c=None: tool_doubao_ask_file(
         a.get("question", ""), a.get("path", ""), int(a.get("timeout", 600)),
         a.get("conversation_id", ""), c, a.get("background", False), a.get("request_id", "")),
@@ -1206,7 +1253,8 @@ DISPATCH = {
 }
 
 
-CDP_TOOLS = set(DISPATCH) - {"doubao_tasks", "doubao_batch", "doubao_collect", "doubao_compare", "doubao_usage"}
+CDP_TOOLS = set(DISPATCH) - {"doubao_tasks", "doubao_batch", "doubao_collect", "doubao_compare",
+                             "doubao_usage", "doubao_queue", "doubao_resume"}
 _INFLIGHT = set()
 # ─────────────────────────── MCP stdio 协议 ───────────────────────────
 
@@ -1311,6 +1359,15 @@ def _set_progress(reporter):
     _PROGRESS_LOCAL.reporter = reporter
 
 
+@contextmanager
+def _window(port, cancel=None):
+    with window_lock(port, cancel):
+        try:
+            yield
+        finally:
+            idle.record_activity(port)
+
+
 def _invoke(name, args, cancel=None):
     fn = DISPATCH[name]
     if name not in CDP_TOOLS or (name == "doubao_task" and args.get("action","get") == "get"):
@@ -1322,7 +1379,7 @@ def _invoke(name, args, cancel=None):
                                                    or args["conversation_id"] == job.cid):
             return job.view()
     port = port_number(args.get("port") if name == "doubao_launch" else None)
-    with window_lock(port, cancel):
+    with _window(port, cancel):
         # CDP verifies the configured owner on every connection, including reconnects.
         return fn(args, cancel)
 
@@ -1401,6 +1458,7 @@ def _cached_call(params):
     return isinstance(args, dict) and (
         name in ("doubao_tasks", "doubao_usage")
         or (name == "doubao_task" and args.get("action", "get") == "get")
+        or (name == "doubao_queue" and args.get("action") in ("list", "get"))
         or (name == "doubao_collect" and args.get("refresh") is False))
 
 
@@ -1519,6 +1577,10 @@ def cli():
                          help="按需启动或复用专用后台，等待登录和输入区就绪，绝不自动打开登录窗口")
     actions.add_argument("--stop-background", action="store_true",
                          help="仅请求空闲的专用后台实例正常退出，不操作主实例")
+    actions.add_argument("--release-if-idle", type=int, metavar="SECONDS",
+                         help="只检查一次。空闲达到指定秒数后请求专用后台正常退出")
+    parser.add_argument("--idle-seconds", type=int, metavar="SECONDS",
+                        help="仅后台 stdio 服务有效，运行期间按指定空闲秒数检查正常退出")
     parser.add_argument("--background-desktop", action="store_true",
                         help="使用 Windows 独立桌面和专用配置，默认端口 9444")
     actions.add_argument("--list-tools", action="store_true", help="输出工具 JSON Schema")
@@ -1529,13 +1591,36 @@ def cli():
     options = parser.parse_args()
     if options.call is None and (options.args is not None or options.args_file is not None):
         parser.exit(2, "--args 或 --args-file 需要与 --call 一起使用\n")
-    if options.background_desktop or options.ensure_background:
+    checking_idle = options.idle_seconds is not None or options.release_if_idle is not None
+    if checking_idle:
+        try:
+            instances.background_desktop()
+        except ValueError as exc:
+            parser.exit(2, _error_text(exc) + "\n")
+    if options.background_desktop or options.ensure_background or options.release_if_idle is not None:
         os.environ["DOUBAO_DESKTOP"] = "background"
-    if options.login or options.stop_background or options.ensure_background:
+    if checking_idle:
+        try:
+            port_number()
+        except ValueError as exc:
+            parser.exit(2, _error_text(exc) + "\n")
+    if options.idle_seconds is not None:
+        if (options.idle_seconds <= 0 or options.call is not None or options.list_tools
+                or options.login or options.stop_background or options.ensure_background
+                or options.release_if_idle is not None or sys.platform != "win32"
+                or os.getenv("DOUBAO_DESKTOP", "").strip().lower() != "background"):
+            parser.exit(2, "--idle-seconds 仅用于 Windows 独立后台 stdio 服务，需要正整数秒数\n")
+    if options.release_if_idle is not None and options.release_if_idle <= 0:
+        parser.exit(2, "--release-if-idle 需要正整数秒数\n")
+    if options.login or options.stop_background or options.ensure_background or options.release_if_idle:
         from . import lifecycle
         try:
-            out = (_invoke("doubao_launch", {"wait_ready": 60}) if options.ensure_background
-                   else lifecycle.manage(options.login))
+            if options.release_if_idle:
+                out = idle.release_if_idle(options.release_if_idle)
+            elif options.ensure_background:
+                out = _invoke("doubao_launch", {"wait_ready": 60})
+            else:
+                out = lifecycle.manage(options.login)
         except Exception as exc:
             out = {"ok": False, "error": _error_text(exc)}
         print(json.dumps(out, ensure_ascii=False, indent=2), flush=True)
@@ -1546,7 +1631,8 @@ def cli():
         print(json.dumps(TOOLS, ensure_ascii=False, indent=2))
         return
     if options.call is None:
-        serve()
+        with idle.watch(options.idle_seconds):
+            serve()
         return
     name = options.call
     started = time.monotonic()

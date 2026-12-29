@@ -1,6 +1,6 @@
 # doubao-client-mcp
 
-> Windows 豆包桌面客户端的非官方 MCP stdio 服务。当前版本 2.0.1，通过本机 CDP 操作真实客户端，支持独立桌面、异步任务、模型对照、附件、来源、媒体和云电脑取回。
+> Windows 豆包桌面客户端的非官方 MCP stdio 服务。当前版本 2.1.0，通过本机 CDP 操作真实客户端，支持独立桌面、异步任务、模型对照、附件、来源、媒体和云电脑取回。
 
 ## 入口
 
@@ -19,6 +19,6 @@
 1. 先用 `doubao_status` 确认可用。后台要求 `desktop_verified` 为真。后台可用 `doubao_launch` 的 `wait_ready` 参数或本机 `--ensure-background` 完成按需启动和就绪核验。登录、正常退出和处理弹窗保留给用户。
 2. `doubao_ask` 默认新建工作任务，日常问答请明确指定 `mode: "chat"`。设置 `background: true` 可先拿任务号，独立窗口另由 `DOUBAO_DESKTOP=background` 控制。独立桌面不限制本机执行或账号同步。
 3. 同一操作保留 `request_id`，已派发任务通过 `doubao_wait` 续等，用 `doubao_task` 查询或恢复。未确认发送时不要重发。选择题需要原 `panel_id` 和用户选择。
-4. `doubao_batch` 按顺序提交，`doubao_compare` 每个模型各发一次，`doubao_collect` 按任务号列表收取。区分提交完成与生成完成。
+4. `doubao_batch` 按顺序提交，`doubao_compare` 每个模型各发一次，`doubao_collect` 按任务号列表收取。区分提交完成与生成完成。`doubao_queue` 按请求号依次派发和收取，`doubao_resume` 按任务号续收。`doubao_route` 按实时菜单给本地建议，发消息时用 `strategy` 或 `preferred`。
 5. 来源按引用卡片、检索参考资料和正文链接分开。设 `expand: false` 保持检索面板折叠状态。用 `doubao_sources` 和 `doubao_media` 针对具体回复读取。只报告实际取回的文件和有证据的来源。
 6. 指定本机路径和上传文件是两种不同授权。云电脑取回会在原会话发送分段查询。只查看用户授权的会话、文件和目录。排障使用 `doubao_doctor` 的精简报告。

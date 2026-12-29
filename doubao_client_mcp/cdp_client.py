@@ -244,6 +244,8 @@ class DoubaoCDP:
         self.last_artifacts = []
         self.last_attachments = None
         self.last_stop = None
+        # Standalone callers retain the original behaviour. MCP cancellation only detaches.
+        self.stop_on_cancel = True
         self.last_env = None
         self.last_permission = None
         self.last_project = None
@@ -1230,7 +1232,7 @@ class DoubaoCDP:
         self._close_model_menu()
         return items
 
-    def select_model(self, name: str, timeout: int = 10) -> dict:
+    def select_model(self, name: str, timeout: int = 10, exact=False) -> dict:
         """只复用完整名称相符的模型。前缀必须在菜单中唯一。"""
         name = (name or "").strip()
         if not name:
@@ -1240,7 +1242,9 @@ class DoubaoCDP:
             return {"model": before, "changed": False}
 
         items = self._open_model_menu(max(3, timeout // 2))
-        matches = [i for i in items if i == name] or [i for i in items if i.startswith(name)]
+        matches = [i for i in items if i == name]
+        if not matches and not exact:
+            matches = [i for i in items if i.startswith(name)]
         if len(matches) != 1:
             self._close_model_menu()
             raise CDPError("模型名称不存在或不唯一，请使用完整名称。可选模型为 " + "、".join(items))
@@ -2187,7 +2191,7 @@ class DoubaoCDP:
                     continue
                 observed_cid = current
                 if cancel_check and cancel_check():
-                    if cid and ctx.get("confirmed"):
+                    if self.stop_on_cancel and cid and ctx.get("confirmed"):
                         try:
                             if (turn.observe(ctx, self._nodes())[0]
                                     and self.task_state().get("break_visible")):
@@ -2529,7 +2533,8 @@ class DoubaoCDP:
             cancel_check=None, mode: str = None,
             model: str = None, files=None,
             env: str = None, permission: str = None, project: str = None,
-            on_progress=None, workbench="", skill="", reasoning="", web_search=None) -> str:
+            on_progress=None, workbench="", skill="", reasoning="", web_search=None,
+            strategy="", preferred=None, exact_model=False) -> str:
         """
         发一条消息并等待回复
 
@@ -2555,6 +2560,8 @@ class DoubaoCDP:
 
         from .capabilities import select_capabilities
 
+        if model and (strategy or preferred is not None):
+            raise CDPError("显式模型与选模策略不能同时指定")
         self._check_cancel(cancel_check)
         self.last_capabilities = {}
         self.last_model = None
@@ -2605,8 +2612,18 @@ class DoubaoCDP:
         if permission and not conversation_id:
             self.last_permission = self.set_permission(permission)
 
+        if strategy or preferred is not None:
+            from .routing import choose
+            self._checked_conversation(cid)
+            decision = choose(self.list_models(), strategy or "auto", question, preferred)
+            if not decision["ok"]:
+                raise CDPError(decision["error"])
+            model = decision["model"]
+            self.turn_context["routing"] = decision
+            exact_model = True
         if model:
-            self.last_model = self.select_model(model)
+            self._checked_conversation(cid)
+            self.last_model = self.select_model(model, exact=True) if exact_model else self.select_model(model)
         if skill or reasoning or web_search is not None:
             self._checked_conversation(cid)
             self.last_capabilities.update(select_capabilities(

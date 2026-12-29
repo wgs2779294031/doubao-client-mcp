@@ -223,6 +223,15 @@ def _update_pending(exe, profile):
 
 def _unused_profile(exe, profile):
     """A second launch with a profile in use could bring an existing window forward."""
+    _inspect_clients(exe, profile, launching=True)
+
+
+def check_update_safe(exe, profile):
+    """Idle release can also trigger an update of the shared installation."""
+    _inspect_clients(exe, profile, launching=False)
+
+
+def _inspect_clients(exe, profile, launching):
     script = r"""
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
@@ -257,9 +266,11 @@ ConvertTo-Json -InputObject $rows -Compress
                     main = Path(local) / "Doubao" / "User Data"
                     shared = path.parent.parent in (main, main.resolve())
                 if shared:
-                    raise CDPError("豆包更新程序正在运行，未启动。请等待更新结束后重试")
+                    raise CDPError("豆包更新程序正在运行，请等待更新结束后重试")
                 continue
             clients = True
+            if not launching:
+                continue
             if not proc["exe"] or not proc["command"]:
                 raise CDPError("有豆包进程无法核实配置目录，已停止后台启动")
             args = _argv(proc["command"])[1:]
@@ -273,13 +284,13 @@ ConvertTo-Json -InputObject $rows -Compress
                             raise CDPError("已有豆包使用目标调试端口，未重复启动")
                     elif not value or Path(value).resolve() == profile:
                         raise CDPError("专用配置正在使用，请正常退出该实例后再试")
-        if clients and _update_pending(exe, profile):
-            raise CDPError("检测到待更新或无法核实更新状态。豆包升级可能关闭其他窗口，未启动。"
+        if (not launching or clients) and _update_pending(exe, profile):
+            raise CDPError("检测到待更新或无法核实更新状态。豆包升级可能关闭其他窗口，已暂停操作。"
                            "请保存工作，待更新完成后用 doubao_status 核对")
     except CDPError:
         raise
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, IndexError, RuntimeError) as exc:
-        raise CDPError("无法核对后台配置目录占用，未启动客户端") from exc
+        raise CDPError("无法核对后台配置目录占用，已暂停操作") from exc
 
 
 def launch(port=None, isolated=None, executable=None, cancel=None):
