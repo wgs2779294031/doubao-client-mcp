@@ -35,6 +35,7 @@ def database():
     db.row_factory = sqlite3.Row
     try:
         with db:
+            db.execute("PRAGMA secure_delete=ON")
             db.execute("CREATE TABLE IF NOT EXISTS turns (port INTEGER, cid TEXT, "
                        "updated REAL, context TEXT, PRIMARY KEY(port,cid))")
             yield db
