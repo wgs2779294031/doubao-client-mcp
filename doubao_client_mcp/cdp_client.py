@@ -238,6 +238,7 @@ class DoubaoCDP:
         self.timeout = timeout
         self.ws = None
         self._mid = 0
+        self._retry_deadline = None
         self._page_url = None
         # 最近一次 ask 的副产物，给上层拼返回值用
         self.last_artifacts = []
@@ -275,16 +276,27 @@ class DoubaoCDP:
             raise CDPError("调试端口所属进程已变化，拒绝继续")
         self._owner_identity = identity
 
+    def _connect_timeout(self, limit):
+        if self._retry_deadline is None:
+            return limit
+        left = self._retry_deadline - time.monotonic()
+        if left <= 0:
+            raise CDPError("CDP 重连已超时")
+        return min(limit, left) if limit is not None else left
+
     def _local_json(self, path, timeout):
         # A direct HTTPConnection never uses proxy environment variables or follows redirects.
         self._verify_owner()
-        conn = HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        conn = HTTPConnection("127.0.0.1", self.port, timeout=self._connect_timeout(timeout))
         try:
             conn.request("GET", path)
             reply = conn.getresponse()
-            if reply.status != 200:
-                raise CDPError("本机调试接口未正常响应")
-            return json.loads(reply.read())
+            try:
+                if reply.status != 200:
+                    raise CDPError("本机调试接口未正常响应")
+                return json.loads(reply.read())
+            finally:
+                reply.close()
         except (OSError, HTTPException, ValueError) as exc:
             raise CDPError(f"调试端口 {self.port} 未就绪，未切换到其他实例") from exc
         finally:
@@ -335,14 +347,20 @@ class DoubaoCDP:
         # Supply a pre-connected loopback socket: older websocket-client releases
         # ignore http_no_proxy when no explicit HTTP proxy is configured.
         peer = ("127.0.0.1", self.port)
-        raw = socket.create_connection(peer, timeout=self.timeout)
+        raw = socket.create_connection(peer, timeout=self._connect_timeout(self.timeout))
         try:
+            handshake_timeout = self._connect_timeout(self.timeout)
+            if self._retry_deadline is not None:
+                # Pre-connected sockets keep the TCP timeout during the handshake.
+                raw.settimeout(handshake_timeout)
             ws = create_connection(target["webSocketDebuggerUrl"], socket=raw,
-                                   timeout=self.timeout, suppress_origin=True, redirect_limit=0)
+                                   timeout=handshake_timeout, suppress_origin=True, redirect_limit=0)
             if ws.getstatus() != 101 or ws.sock is not raw or raw.getpeername() != peer:
                 raise CDPError("调试握手或目标地址不符，未连接")
             self._verify_owner()
-        except Exception:
+            if self._retry_deadline is not None:
+                ws.settimeout(self.timeout)
+        except BaseException:
             raw.close()
             raise
         self.ws = ws
@@ -350,13 +368,24 @@ class DoubaoCDP:
         self._target_id = target["id"]
         return self
 
+    @staticmethod
+    def _shutdown(ws):
+        # websocket-client may set connected=False on a close frame while
+        # retaining the socket. Its graceful close() then returns immediately.
+        try:
+            ws.shutdown()
+        except Exception:
+            pass
+
     def close(self):
-        if self.ws:
+        ws, self.ws = self.ws, None
+        if ws is not None:
             try:
-                self.ws.close()
+                ws.close()
             except Exception:
                 pass
-            self.ws = None
+            finally:
+                self._shutdown(ws)
 
     def __enter__(self):
         return self.connect()
@@ -403,7 +432,10 @@ class DoubaoCDP:
                     left = remaining()
                     if callable(setter):
                         setter(left)
-                    msg = json.loads(ws.recv())
+                    frame = ws.recv()
+                    if frame in ("", b""):
+                        raise WebSocketConnectionClosedException("CDP peer closed")
+                    msg = json.loads(frame)
                     remaining()
                     if msg.get("id") != mid:
                         continue
@@ -413,7 +445,10 @@ class DoubaoCDP:
             except CDPError:
                 raise
             except Exception as exc:
-                if not (safe and _retry and self._looks_like_drop(exc)):
+                dropped = self._looks_like_drop(exc)
+                if dropped or isinstance(exc, (WebSocketTimeoutException, TimeoutError, socket.timeout)):
+                    self._shutdown(ws)
+                if not (safe and _retry and dropped):
                     raise CDPError(f"CDP {phase}失败（{method}）: {type(exc).__name__}: {exc}") from exc
             finally:
                 # Always restore the same socket, never a replacement created on retry.
@@ -425,7 +460,15 @@ class DoubaoCDP:
                         pass
             _retry = False
             remaining()
-            self._reconnect()
+            self._retry_deadline = deadline
+            try:
+                self._reconnect()
+            except CDPError:
+                raise
+            except Exception as exc:
+                raise CDPError(f"CDP 重连失败（{method}）: {type(exc).__name__}") from exc
+            finally:
+                self._retry_deadline = None
             remaining()
 
     @staticmethod
@@ -688,8 +731,8 @@ class DoubaoCDP:
 
     def _wait_conv(self, cid: str, wait: int) -> bool:
         """等 URL 切到目标会话，并且输入框已就绪"""
-        deadline = time.time() + max(3, int(wait))
-        while time.time() < deadline:
+        deadline = time.monotonic() + max(3, int(wait))
+        while time.monotonic() < deadline:
             time.sleep(0.6)
             try:
                 href = self.ev("location.href", timeout=5000, read_only=True) or ""
@@ -1172,8 +1215,8 @@ class DoubaoCDP:
             self.connect()
         if not self._trusted_click(self._MODEL_CHIP):
             raise CDPError("找不到模型菜单")
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             time.sleep(0.4)
             items = self.ev(self._MODEL_ROWS + ".map(i => i.name)", timeout=5000, read_only=True)
             if isinstance(items, list) and items:
@@ -1338,9 +1381,9 @@ class DoubaoCDP:
                 "button": "left", "clickCount": 1}, timeout=6)
             time.sleep(0.15)
 
-        deadline = time.time() + max(4, timeout)
+        deadline = time.monotonic() + max(4, timeout)
         hit = ""
-        while time.time() < deadline and not hit:
+        while time.monotonic() < deadline and not hit:
             time.sleep(0.4)
             hit = self._click_item(want, "menuitem")
         if not hit:
@@ -1369,9 +1412,9 @@ class DoubaoCDP:
             return {"env": before, "changed": False}
 
         self._trusted_click(self._ENV_CHIP)
-        deadline = time.time() + 15
+        deadline = time.monotonic() + 15
         hit = ""
-        while time.time() < deadline and not hit:
+        while time.monotonic() < deadline and not hit:
             time.sleep(0.5)
             # 这项的菜单是「对话 / 工作任务 本地电脑 / 云电脑 / 设备名」，
             # 所以用包含匹配，不能整串相等
@@ -1383,9 +1426,9 @@ class DoubaoCDP:
                     "key": "Escape", "code": "Escape"}, timeout=6)
             raise CDPError(f"执行环境菜单里没有「{want}」")
 
-        deadline = time.time() + timeout
+        deadline = time.monotonic() + timeout
         after = self.current_env()
-        while time.time() < deadline and after != want:
+        while time.monotonic() < deadline and after != want:
             time.sleep(1.5)
             after = self.current_env()
         if after != want:
@@ -1429,9 +1472,9 @@ class DoubaoCDP:
                 "button": "left", "clickCount": 1}, timeout=6)
             time.sleep(0.15)
 
-        deadline = time.time() + max(4, timeout)
+        deadline = time.monotonic() + max(4, timeout)
         hit = ""
-        while time.time() < deadline and not hit:
+        while time.monotonic() < deadline and not hit:
             time.sleep(0.4)
             hit = self._click_item(want, "option")
         if not hit:
@@ -1463,8 +1506,8 @@ class DoubaoCDP:
         tid = "create_office_task_button" if mode == "work" else "create_conversation_button"
         if not on_new:
             self._trusted_click(f'[data-testid="{tid}"]')
-            deadline = time.time() + max(5, wait)
-            while time.time() < deadline:
+            deadline = time.monotonic() + max(5, wait)
+            while time.monotonic() < deadline:
                 time.sleep(0.6)
                 try:
                     href = self.ev("location.href", timeout=5000, read_only=True) or ""
@@ -1562,10 +1605,10 @@ class DoubaoCDP:
                    timeout=30)
 
         # 在同一帧按文件名精确计数。已有附件、同名少一份、只命中后缀均不能通过。
-        deadline = time.time() + max(5, wait)
+        deadline = time.monotonic() + max(5, wait)
         wanted = Counter(os.path.basename(p) for p in paths)
         pending = wanted
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             time.sleep(0.8)
             self._check_cancel(cancel_check)
             if conversation_id is not None:
@@ -1841,8 +1884,8 @@ class DoubaoCDP:
                     "多选面板里没找到「下一个/提交」按钮，先把选项勾上了，"
                     "但发不出去。把这一刻的界面发我，我补按钮选择器")
 
-        deadline = time.time() + 12
-        while time.time() < deadline:
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
             time.sleep(0.5)
             self._check_cancel(cancel_check)
             self._checked_conversation(cid)
@@ -1920,8 +1963,8 @@ class DoubaoCDP:
         cid = self._resume()
         pending = [str(a) for a in (answers or [])]
         picked = []
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             self._check_cancel(cancel_check)
             self._checked_conversation(cid)
             panel = self.choices()
@@ -1935,7 +1978,7 @@ class DoubaoCDP:
             if expected_panel:
                 raise CDPError("选项面板已消失，未继续操作")
             try:
-                res = self._wait_reply(timeout=max(0, deadline - time.time()),
+                res = self._wait_reply(timeout=max(0, deadline - time.monotonic()),
                                        on_progress=on_progress, cancel_check=cancel_check)
             except NeedsChoice:
                 if pending:
@@ -1999,9 +2042,9 @@ class DoubaoCDP:
 
     def _wait_not_working(self, sec: int = 6) -> bool:
         """等界面不再显示「已处理 X 分」且停止按钮消失——用来验证停止到底成没成"""
-        deadline = time.time() + sec
+        deadline = time.monotonic() + sec
         calm = 0
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             time.sleep(0.8)
             st = self.task_state()
             busy = st.get("working") or st.get("break_visible")
@@ -2123,7 +2166,7 @@ class DoubaoCDP:
         """所有等待入口共享会话和消息检查。云文件额外使用调用方的正文校验。"""
         ctx = self.turn_context
         cid = ctx.get("conversation_id") or ""
-        started = time.time()
+        started = time.monotonic()
         early = sending and timeout == 0
         deadline = started + (20 if early else timeout)
         previous, stable_since, quiet, elapsed = None, started, 0, 0
@@ -2138,7 +2181,7 @@ class DoubaoCDP:
                 # 临时页上的气泡尚无稳定 ID，不能把它存成可恢复任务。
                 if sending and not cid and current.startswith("local_"):
                     self._check_cancel(cancel_check)
-                    if time.time() >= min(deadline, started + 20):
+                    if time.monotonic() >= min(deadline, started + 20):
                         break
                     time.sleep(0.25)
                     continue
@@ -2161,6 +2204,8 @@ class DoubaoCDP:
                     # 新建页在本次采样中获得了 ID。丢掉跨页样本，重读完整的一帧。
                     next_id = after["conversation_id"]
                     observed_cid = "" if next_id.startswith("local_") else next_id
+                    if time.monotonic() >= deadline:
+                        break
                     continue
             except CancelledError:
                 raise
@@ -2181,7 +2226,7 @@ class DoubaoCDP:
             bound = ctx.get("question_hash") or ctx.get("question_id") or ctx.get("after_choice")
             if panel and panel.get("choices") and (visible or not bound):
                 self._needs_choice(panel, cid)
-            now = time.time()
+            now = time.monotonic()
             elapsed = round(now - started, 1)
             if text != previous:
                 stable_since, previous = now, text
@@ -2222,6 +2267,8 @@ class DoubaoCDP:
                         self._checked_conversation(cid)
                         if not still_visible or final != text:
                             quiet, visible, text = 0, False, ""
+                            if time.monotonic() >= deadline:
+                                break
                             continue
                         return dict(status="done", answer=self._extract_reply(text, ""),
                                     artifacts=arts, progress=state, conversation_id=cid,

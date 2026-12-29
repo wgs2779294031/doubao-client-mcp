@@ -79,6 +79,20 @@ class Tests(unittest.TestCase):
         self.assertTrue(srv._invoke("doubao_task",dict(task_id=task,action="forget"))["forgotten"])
         self.assertFalse(jobs.listing()["tasks"])
 
+    def test_crashed_dispatch_is_not_treated_as_a_running_job(self):
+        for action in ("wait", "refresh", "cancel"):
+            with self.subTest(action=action):
+                job, _ = jobs.reserve({}, action)
+                info = dict(task_id=job.id)
+                self.assertEqual(srv._invoke("doubao_task", info)["status"], "dispatching")
+                with patch.object(srv, "client", side_effect=AssertionError("must not send")):
+                    result = (srv._invoke("doubao_wait", info) if action == "wait"
+                              else srv._invoke("doubao_task", dict(info, action=action)))
+                self.assertEqual(result["status"], "send_unknown")
+                self.assertFalse(result["ok"])
+                self.assertEqual(result, jobs.get(job.id).view())
+        self.assertEqual(Window.sent, [])
+
     def test_batch_and_order(self):
         args = dict(tasks=[dict(question=q) for q in ("a","b","c")],request_id="group")
         r = srv._invoke("doubao_batch",args)

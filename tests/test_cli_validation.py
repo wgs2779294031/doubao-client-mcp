@@ -107,6 +107,13 @@ class EntryTests(unittest.TestCase):
         self.assertNotIn("offline", srv._INFLIGHT)
         return result
 
+    def test_ensure_background_is_one_call_in_the_correct_mode(self):
+        self.cli("--ensure-background")
+        self.invoke.assert_called_once_with("doubao_launch", {"wait_ready": 60})
+        self.assertEqual(os.environ["DOUBAO_DESKTOP"], "background")
+        self.cli("--ensure-background", "--login", code=2)
+        self.invoke.assert_called_once()
+
     def test_module_version_and_tools(self):
         self.assertEqual(self.cli("--version", module=True).strip(), __version__)
         tools = json.loads(self.cli("--list-tools", module=True))

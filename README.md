@@ -40,10 +40,12 @@ python -m doubao_client_mcp --call doubao_status
 确认输出的 `desktop_verified` 和 `usable` 都为 `true`。登录完成后，日常启动和退出用下面两条命令。两条命令按需单独执行。
 
 ```powershell
-python -m doubao_client_mcp --background-desktop --call doubao_launch
+python -m doubao_client_mcp --ensure-background
 python -m doubao_client_mcp --stop-background
 ```
 
+- `--ensure-background` 复用现有专用实例，若未启动则按需拉起。端口就绪后最多再等 60 秒，确认同一个进程已登录、能够输入且桌面归属正确，返回 `status: "ready"` 和 `usable: true`。MCP 后台配置可调用 `doubao_launch` 并传 `{"wait_ready":60}`。省略或传 0 仍只等调试端口。
+- 遇到 `login_required` 请在本机手动登录，`blocked` 表示有弹窗或选项待处理，`not_ready` 时先检查状态。不要因为就绪超时而切换到主窗口或重复启动。
 - 后台默认使用 9444。自定义端口时，在首次登录前设置 `$env:DOUBAO_CDP_PORT = "9555"`，并在 MCP 配置中使用相同值。不同端口对应不同用户目录。
 - `--login` 与 `--stop-background` 仅供本机命令行使用。退出会检查未收取的任务、草稿、附件和弹窗，并核验进程已退出。普通主实例不在管理范围内。
 - 多个实例共用客户端安装目录。豆包自身的更新程序可能退出其他窗口。启动前会检查已知的待更新标记，发现风险且其他豆包仍在运行时停止新启动。若提示更新，先保存工作，正常退出其他实例。更新结束后先用 `doubao_status` 核验。新版更新机制可能变化，检查无法覆盖所有更新情形。
@@ -136,7 +138,7 @@ python -m doubao_client_mcp --call doubao_wait --args-file .\wait.json
 ## 数据、权限与兼容性
 
 - 调试端口能操作已登录的客户端。仅供可信的本机工具使用，请勿转发到局域网或公网。对话、上传、云电脑、模型和素材生成受账号及服务条款约束。
-- 默认数据目录为 `%LOCALAPPDATA%\doubao-client-mcp`，可用 `DOUBAO_MCP_STATE_DIR` 指定。登录、MCP 和命令行必须一致。专用用户数据保存在 `profiles/<端口>`，独立模式和后台模式分别保存任务记录、云文件缓存与统计。不要共享整个目录。
+- 默认数据目录为 `%LOCALAPPDATA%\doubao-client-mcp`，可用 `DOUBAO_MCP_STATE_DIR` 指定。请选择长期保留的本地目录，避免临时目录、同步盘或按日期清理的缓存。登录、MCP 和命令行必须一致。迁移前确认无待办，再正常退出专用实例，保留原目录和回退方案，切勿复制运行中的个人资料。专用用户数据保存在 `profiles/<端口>`，独立模式和后台模式分别保存任务记录、云文件缓存与统计。不要共享整个目录。
 - 本地任务记录可能包含回答、路径和文件信息。`doubao_task` 的 `get` 只读缓存，`refresh` 查询原会话，`forget` 清除本机任务及请求号，之后同一请求号可再次发送。云文件缓存用 `doubao_cloud_cache_clear` 清理。清理本地记录不会删除豆包中的会话。
 - `doubao_usage` 汇总本机调用、返回状态与耗时，不能用于核算真实扣费。`DOUBAO_MCP_USAGE=0` 可关闭计数，`clear: true` 可清空统计。默认不截图。仅排障时启用 `DOUBAO_MCP_SCREENSHOTS=1`，截图可能包含私人内容。
 - 分享问题请优先导出 `doubao_doctor` 的白名单报告。可用 `destination` 指定已有目录里的新 JSON 文件。`doubao_status` 的详细输出可能包含页面标题和弹窗内容。

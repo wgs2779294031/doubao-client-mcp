@@ -6,6 +6,8 @@ from http.client import HTTPConnection, HTTPException
 import json
 import os
 from pathlib import Path
+import re
+import stat
 import subprocess
 import sys
 import time
@@ -146,30 +148,76 @@ def _ready(port):
         conn.close()
 
 
-def _update_pending(exe, profile):
-    """Best-effort preflight. Per-profile downloads can replace the shared installation."""
-    # The client's 'update' folder can also hold the *old* build after a swap.
-    # Never run an installer or use any path supplied by the update record.
+def _update_entry(path, directory=False):
+    """Reject reparse points (including Windows junctions) before descending."""
     try:
-        if exe.parent.name.casefold() == "app":
-            staged = exe.parent.parent / "update" / "Doubao.exe"
-            try:
-                if staged.stat().st_mtime_ns > exe.stat().st_mtime_ns:
-                    return True
-            except FileNotFoundError:
-                pass
-        try:
-            with (profile / "saman_update_info").open("rb") as stream:
-                raw = stream.read(65537)
-        except FileNotFoundError:
-            return False
-        if len(raw) > 65536:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    expected = stat.S_ISDIR if directory else stat.S_ISREG
+    if not expected(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError("unexpected update entry")
+    return info
+
+
+def _update_json(path):
+    if _update_entry(path) is None:
+        return None
+    with path.open("rb") as stream:
+        raw = stream.read(65537)
+    if len(raw) > 65536:
+        raise ValueError("oversized update metadata")
+    record = json.loads(raw)
+    if not isinstance(record, dict):
+        raise ValueError("invalid update metadata")
+    return record
+
+
+def _app_version(folder):
+    # The embedded Chromium file version can be identical across Doubao releases.
+    manifest = _update_json(folder / "manifest.json")
+    if manifest is None:
+        return None
+    version = manifest.get("version")
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]{1,10}(?:\.[0-9]{1,10}){1,3}", version):
+        raise ValueError("unknown app version")
+    parts = tuple(map(int, version.split(".")))
+    return parts + (0,) * (4 - len(parts))
+
+
+def _staged_update(exe):
+    if exe.parent.name.casefold() != "app":
+        return False
+    folder = exe.parent.parent / "update"
+    if _update_entry(folder, directory=True) is None:
+        return False
+    staged = _update_entry(folder / "Doubao.exe")
+    if staged is None:
+        return False
+    current, candidate = _app_version(exe.parent), _app_version(folder)
+    if current != candidate:
+        # A swap can leave an older backup with a newer filesystem timestamp.
+        return current is None or candidate is None or candidate > current
+    return staged.st_mtime_ns > exe.stat().st_mtime_ns
+
+
+def _update_pending(exe, profile):
+    """Best-effort preflight. Never follow paths supplied by an update record."""
+    try:
+        if profile.resolve() != profile or _staged_update(exe):
             return True
-        record = json.loads(raw)
-        return not isinstance(record, dict) or any(record.get(k) for k in (
-            "vulcan_update_is_running", "vulcan_update_installed_latest_version",
-            "vulcan_update_latest_version_install_path"))
-    except (OSError, ValueError, RecursionError):
+        record = _update_json(profile / "saman_update_info")
+        if record is None:
+            return False
+        # Other fields (e.g. block lists and release notes) can be historical.
+        idle = {"vulcan_update_is_running": False,
+                "vulcan_update_installed_latest_version": "",
+                "vulcan_update_latest_version_install_path": ""}
+        if not record.keys() & idle.keys():
+            return True  # empty or unrecognised schema
+        return any(type(record[key]) is not type(value) or record[key] != value
+                   for key, value in idle.items() if key in record)
+    except (OSError, ValueError, RuntimeError):
         return True
 
 
@@ -181,6 +229,10 @@ $ErrorActionPreference = 'Stop'
 $rows = @(Get-CimInstance Win32_Process -Filter "Name='Doubao.exe'" |
     Where-Object { $_.CommandLine -notmatch '(?:^|\s)--type=' } |
     ForEach-Object { [PSCustomObject]@{exe=$_.ExecutablePath; command=$_.CommandLine} })
+# Do not collect command lines from other applications' updaters.
+$rows += @(Get-CimInstance Win32_Process -Filter "Name='update.exe'" -Property ExecutablePath |
+    Where-Object { $_.ExecutablePath } |
+    ForEach-Object { [PSCustomObject]@{updater=$_.ExecutablePath} })
 ConvertTo-Json -InputObject $rows -Compress
 """
     if exe.name.casefold() != "doubao.exe":
@@ -189,22 +241,44 @@ ConvertTo-Json -InputObject $rows -Compress
     try:
         result = subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-Command", script],
                                 capture_output=True, check=True, timeout=30, creationflags=0x08000000)
-        clients = json.loads(result.stdout.decode("utf-8-sig"))
-        for proc in clients:
+        rows = json.loads(result.stdout.decode("utf-8-sig"))
+        if not isinstance(rows, list):
+            raise ValueError("invalid process snapshot")
+        install = exe.parent.parent if exe.parent.name.casefold() == "app" else exe.parent
+        local = os.getenv("LOCALAPPDATA")
+        clients = False
+        for proc in rows:
+            if "updater" in proc:
+                path = Path(proc["updater"])
+                shared = (path.parent == profile / "update_data" or path.parent == install
+                          or (install != install.parent and install in path.parents))
+                if not shared and local and path.parent.name.casefold() == "update_data":
+                    # User Data may be a junction. Compare paths only.
+                    main = Path(local) / "Doubao" / "User Data"
+                    shared = path.parent.parent in (main, main.resolve())
+                if shared:
+                    raise CDPError("豆包更新程序正在运行，未启动。请等待更新结束后重试")
+                continue
+            clients = True
             if not proc["exe"] or not proc["command"]:
                 raise CDPError("有豆包进程无法核实配置目录，已停止后台启动")
             args = _argv(proc["command"])[1:]
             for i, arg in enumerate(args):
                 key, sep, value = arg.partition("=")
-                if key.casefold() == "--user-data-dir":
+                if key.casefold() in ("--user-data-dir", "--remote-debugging-port"):
                     if not sep:
                         value = args[i + 1]
-                    if not value or Path(value).resolve() == profile:
+                    if key.casefold() == "--remote-debugging-port":
+                        if value.lstrip("0") == profile.name:
+                            raise CDPError("已有豆包使用目标调试端口，未重复启动")
+                    elif not value or Path(value).resolve() == profile:
                         raise CDPError("专用配置正在使用，请正常退出该实例后再试")
         if clients and _update_pending(exe, profile):
             raise CDPError("检测到待更新或无法核实更新状态。豆包升级可能关闭其他窗口，未启动。"
-                           "请保存工作并正常退出其他豆包实例，待更新完成后用 doubao_status 核对")
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, IndexError) as exc:
+                           "请保存工作，待更新完成后用 doubao_status 核对")
+    except CDPError:
+        raise
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, IndexError, RuntimeError) as exc:
         raise CDPError("无法核对后台配置目录占用，未启动客户端") from exc
 
 
@@ -234,8 +308,16 @@ def launch(port=None, isolated=None, executable=None, cancel=None):
                     profile.mkdir(parents=True, exist_ok=True)
                     args.append(f"--user-data-dir={profile}")
                     if background or exe.name.casefold() == "doubao.exe":
+                        before = exe.stat()
                         _unused_profile(exe, profile)
                         checkpoint()
+                        # The process snapshot can take seconds. Detect a swap or
+                        # a competing startup before creating another process.
+                        after = exe.stat()
+                        if not os.path.samestat(before, after) or before.st_mtime_ns != after.st_mtime_ns:
+                            raise CDPError("启动检查期间豆包程序发生变化，请待更新完成后重试")
+                        if profile.resolve() != profile or _listener(port) is not None:
+                            raise CDPError("启动检查期间配置目录或端口发生变化，未启动")
                 if background:
                     creator = stack.enter_context(desktop.spawn(args, port))
                 else:

@@ -1,6 +1,6 @@
 # doubao-client-mcp
 
-> Windows 豆包桌面客户端的非官方 MCP stdio 服务。当前版本 2.0.0，通过本机 CDP 操作真实客户端，支持独立桌面、异步任务、模型对照、附件、来源、媒体和云电脑取回。
+> Windows 豆包桌面客户端的非官方 MCP stdio 服务。当前版本 2.0.1，通过本机 CDP 操作真实客户端，支持独立桌面、异步任务、模型对照、附件、来源、媒体和云电脑取回。
 
 ## 入口
 
@@ -16,7 +16,7 @@
 
 ## 操作顺序
 
-1. 先用 `doubao_status` 确认可用。后台要求 `desktop_verified` 为真。需要时用 `doubao_launch` 启动该实例。登录、正常退出和处理弹窗保留给用户。
+1. 先用 `doubao_status` 确认可用。后台要求 `desktop_verified` 为真。后台可用 `doubao_launch` 的 `wait_ready` 参数或本机 `--ensure-background` 完成按需启动和就绪核验。登录、正常退出和处理弹窗保留给用户。
 2. `doubao_ask` 默认新建工作任务，日常问答请明确指定 `mode: "chat"`。设置 `background: true` 可先拿任务号，独立窗口另由 `DOUBAO_DESKTOP=background` 控制。独立桌面不限制本机执行或账号同步。
 3. 同一操作保留 `request_id`，已派发任务通过 `doubao_wait` 续等，用 `doubao_task` 查询或恢复。未确认发送时不要重发。选择题需要原 `panel_id` 和用户选择。
 4. `doubao_batch` 按顺序提交，`doubao_compare` 每个模型各发一次，`doubao_collect` 按任务号列表收取。区分提交完成与生成完成。

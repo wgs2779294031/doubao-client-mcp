@@ -10,7 +10,7 @@ description: 通过本机豆包桌面客户端执行用户指定的对话、工�
 ## 先确认要操作哪个实例
 
 1. 使用 `doubao_status`。只有 `usable: true` 才能发送。要求后台时同时检查 `desktop: "background"` 和 `desktop_verified: true`，确认端口正确。
-2. 后台模式由宿主的 `DOUBAO_DESKTOP=background` 或 `--background-desktop` 控制。未启动时在同一配置调用 `doubao_launch`，然后复查状态。严格保持相同端口和数据目录。核对失败时停止，不能改用其他公开的调试端口。
+2. 后台模式由宿主的 `DOUBAO_DESKTOP=background` 或 `--background-desktop` 控制。未启动时在同一后台配置调用 `doubao_launch` 并传 `{"wait_ready":60}`，或从本机运行 `--ensure-background`。确认 `status: "ready"` 和 `usable: true`。严格保持相同端口和数据目录。核对失败时停止，不能改用其他公开的调试端口。
 3. `isolated: true` 只隔离用户目录。提问的 `background: true` 只控制何时返回。两者单独使用都可能影响前台窗口。`restore` 只能在结束后尝试恢复。
 4. 只有用户主动安排登录时才在本机执行 `--login`，它会打开专用登录窗口。登录由用户亲自完成。使用 `--stop-background` 正常退出空闲后台实例，切勿强制结束客户端。
 5. 主窗口模式可能切换会话或打开菜单。发现草稿、选项、弹窗、桌面归属或会话变化时保留现场，不代用户确认。独立桌面不能限制豆包工作任务启动其他软件。避免打扰时优先普通对话，适用时选云电脑。
