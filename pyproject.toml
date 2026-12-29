@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "doubao-client-mcp"
-version = "1.15.0"
-description = "MCP server for the Doubao desktop client on Windows: ask questions, let it read local files, use its online search (unofficial)"
+version = "2.0.0"
+description = "Unofficial Windows MCP server for Doubao with background desktop isolation, resumable jobs and media export"
 readme = "README.md"
 requires-python = ">=3.8"
 license = { text = "MIT" }
@@ -31,8 +31,7 @@ classifiers = [
   "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = [
-  "requests>=2.25.0",
-  "websocket-client>=1.0.0",
+  "websocket-client>=1.8.0",
 ]
 
 [project.urls]

@@ -20,6 +20,7 @@ import base64
 import binascii
 import os
 import re
+import tempfile
 
 # 一段追问让云端贴多少行 base64。
 # base64 默认 76 列换行（76 字符 = 57 字节原文）；120 行 ≈ 9.2K 字符 ≈ 6.8KB 原文。
@@ -98,10 +99,15 @@ def _sq(path: str) -> str:
     return "'" + str(path).replace("'", "'\\''") + "'"
 
 
+# 双下划线包围的标识会被 Markdown 当成加粗，读取 innerText 时两端消失。
+LIST_END = "DOUBAO_LIST_COMPLETE_V1"
+
+
 def list_prompt(dirpath: str) -> str:
     """列目录：find -printf 输出「大小 路径」每行一条"""
-    return ("在云端终端执行 find %s -type f -printf '%%s %%p\\n'，"
-            "把命令输出原样贴出来，不要加任何解释。" % _sq(dirpath))
+    return ("在云端终端执行 find %s -type f -printf '%%s %%p\\n' && echo %s，"
+            "把命令输出原样贴出来，包括最后一行，不要加任何解释。"
+            % (_sq(dirpath), LIST_END))
 
 
 def meta_prompt(path: str) -> str:
@@ -242,6 +248,15 @@ def resolve_cloud_path(path: str, workdir: str) -> str:
     return base + "/" + p.lstrip("/")
 
 
+def _component(value, fallback):
+    # Windows 设备名、盘符、备用数据流和尾部空格都不能当普通文件名。
+    value = re.sub(r'[\x00-\x1f<>:"/\\|?*]', "_", value).rstrip(" .") or fallback
+    if re.fullmatch(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³]",
+                    value.split(".")[0].rstrip(), re.I):
+        value = "_" + value
+    return value
+
+
 def local_save_path(conversation_id: str, cloud_path: str, dest: str = "") -> str:
     """本地落盘路径。
 
@@ -249,13 +264,42 @@ def local_save_path(conversation_id: str, cloud_path: str, dest: str = "") -> st
     ``~/Doubao/chats/日期/`` 分开，免得被本地产物扫描当成会话产物）；
     给了 dest 就当目录用。
     """
-    name = os.path.basename(str(cloud_path or "").rstrip("/")) or "cloud_file"
-    name = name.replace("\\", "_").replace("/", "_")
-    if name in (".", ".."):
-        name = "cloud_file"
+    name = _component(str(cloud_path or "").rstrip("/").split("/")[-1], "cloud_file")
     if dest:
         root = os.path.expanduser(str(dest))
     else:
         root = os.path.join(os.path.expanduser("~"), "Doubao", "cloud",
-                            str(conversation_id or "unknown"))
+                            _component(str(conversation_id or ""), "unknown"))
     return os.path.join(root, name)
+
+
+def save_unique(path, data):
+    """在目标目录中完成写入后原子发布，同名时换名重试，不替换已有文件。"""
+    parent = os.path.dirname(path) or "."
+    os.makedirs(parent, exist_ok=True)
+    stem, ext = os.path.splitext(path)
+    tmp = tempfile.NamedTemporaryFile(dir=parent, suffix=".part", delete=False)
+    moved = False
+    try:
+        with tmp:
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        index = 0
+        while True:
+            target = path if not index else "%s (%d)%s" % (stem, index, ext)
+            try:
+                if os.name == "nt":
+                    os.rename(tmp.name, target)  # Windows rename 遇到已存在的目标会失败
+                    moved = True
+                else:
+                    os.link(tmp.name, target)
+                return target
+            except FileExistsError:
+                index += 1
+    finally:
+        if not moved:
+            try:
+                os.unlink(tmp.name)
+            except FileNotFoundError:
+                pass
