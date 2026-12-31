@@ -17,6 +17,38 @@ MENU = ["Kimi K3.1 Pro 高速", "Kimi K3.1 Pro", "豆包 2.1 Lite", "自动"]
 
 
 class RoutingTests(unittest.TestCase):
+    def test_late_model_control_and_rows_receive_one_click(self):
+        db = cc.DoubaoCDP()
+        db.ws = object()
+        # Two missing controls followed by a usable one, then delayed rows.
+        db.ev = Mock(side_effect=["", "", '{"x":30,"y":40}', [], MENU])
+        db._call = Mock()
+        with patch.object(cc, "time", Clock()):
+            self.assertEqual(db._open_model_menu(), MENU)
+        self.assertEqual([c.args[0] for c in db.ev.call_args_list[:3]], [db._MODEL_POINT] * 3)
+        self.assertEqual([c.args[1]["type"] for c in db._call.call_args_list],
+                         ["mouseMoved", "mousePressed", "mouseReleased"])
+
+    def test_unavailable_model_control_never_clicks_or_dismisses_a_dialog(self):
+        db = cc.DoubaoCDP()
+        db.ws = object()
+        db.ev = Mock(return_value="")
+        db._call = Mock()
+        with patch.object(cc, "time", Clock()), self.assertRaisesRegex(cc.CDPError, "可操作的模型菜单"):
+            db._open_model_menu(timeout=1)
+        db._call.assert_not_called()
+
+    def test_missing_menu_rows_do_not_toggle_again(self):
+        db = cc.DoubaoCDP()
+        db.ws = object()
+        db._click_rect = Mock(return_value=True)
+        db.ev = Mock(return_value=[])
+        db._close_model_menu = Mock()
+        with patch.object(cc, "time", Clock()), self.assertRaisesRegex(cc.CDPError, "没有读到"):
+            db._open_model_menu(timeout=1)
+        db._click_rect.assert_called_once_with(db._MODEL_POINT)
+        db._close_model_menu.assert_called_once_with()
+
     def test_auto_intent_is_local_and_does_not_echo_question(self):
         for query, target, expected in [
             ("你好", "balanced", "自动"),

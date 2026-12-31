@@ -445,7 +445,7 @@ for _name in ("doubao_wait", "doubao_choose"):
 _SCHEMAS["doubao_launch"]["isolated"] = {"type": "boolean",
     "description": "默认遵循 MCP 配置。独立用户目录需单独登录，后台桌面始终使用独立目录。"}
 _SCHEMAS["doubao_launch"]["wait_ready"] = {"type": "integer", "minimum": 0, "maximum": 600,
-    "description": "仅限独立后台。端口接通后等待界面就绪的秒数。托管模式冷启动默认 60 秒，其他情况默认 0。"}
+    "description": f"仅限独立后台。端口接通后等待界面就绪的秒数。托管模式冷启动默认 {managed.COLD_READY_SECONDS} 秒，其他情况默认 0。"}
 _register("doubao_tasks", "列出本机已登记的后台任务，不切换窗口，不读取对话正文。",
           {"limit": {"type": "integer", "default": 30}, "status": {"type": "string"}})
 _register("doubao_task", "读取已保存的任务。refresh 回到原会话收取进度或结果，cancel 尝试停止本轮，"
@@ -1442,27 +1442,20 @@ def _managed_call(port, name, args, cancel, fn, bind):
     if cancel and cancel():
         raise CancelledError("已取消，未派发新操作")
 
-    def track_slow_start(result):
-        # The process may finish loading after our readiness budget. Track only
-        # a newly started, verified client, never a denied launch or a swap.
-        if (previous is None and result.get("started") and result.get("status") == "not_ready"
-                and result.get("desktop_verified") and result.get("isolated") and result.get("port") == port):
-            bind(None, result.get("pid"))
-
     if name == "doubao_launch":
         if previous is None and "wait_ready" not in args:
-            args = dict(args, wait_ready=60)
+            args = dict(args, wait_ready=managed.COLD_READY_SECONDS)
         result = fn(args, cancel)
         if result.get("ok"):
             bind(previous, result.get("pid"))
         else:
-            track_slow_start(result)
+            managed.track_slow_start(bind, previous, result, port)
         return result
     if previous is None:
-        ready = tool_doubao_launch(port, True, cancel, wait_ready=60)
+        ready = tool_doubao_launch(port, True, cancel, wait_ready=managed.COLD_READY_SECONDS)
         if not (ready.get("ok") and ready.get("usable") and ready.get("desktop_verified")
                 and ready.get("isolated") and ready.get("port") == port):
-            track_slow_start(ready)
+            managed.track_slow_start(bind, previous, ready, port)
             return dict(ready, ok=False)
         pid = ready.get("pid")
     else:
@@ -1747,7 +1740,8 @@ def _run_cli(options):
             if options.release_if_idle:
                 out = idle.release_if_idle(options.release_if_idle)
             elif options.ensure_background:
-                out = _invoke("doubao_launch", {"wait_ready": 60})
+                wait = managed.COLD_READY_SECONDS if options.managed_background else 60
+                out = _invoke("doubao_launch", {"wait_ready": wait})
             else:
                 out = lifecycle.manage(options.login)
                 if options.login and out.get("ok") and managed.seconds() is not None:
