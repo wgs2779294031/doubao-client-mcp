@@ -14,6 +14,7 @@
     python install.py
     python install.py --print-config [--port 9333 --isolated] [--installed [命令路径]]
     python install.py --print-config --background-desktop [--port 9444]
+    python install.py --print-config --managed-background [--idle-seconds 1800]
 """
 import argparse
 import os
@@ -112,10 +113,13 @@ def check_client():
     return None
 
 
-def build_config(path_python=None, port=None, isolated=False, installed=None, background_desktop=False):
+def build_config(path_python=None, port=None, isolated=False, installed=None, background_desktop=False,
+                 managed_background=False, idle_seconds=None):
     """生成配置不依赖第三方包，也不启动任何外部命令。"""
-    background = settings.background_desktop() or background_desktop
+    background = settings.background_desktop() or background_desktop or managed_background
     isolated = settings.requires_verification() or isolated or background
+    if idle_seconds is not None and (not background or type(idle_seconds) is not int or idle_seconds <= 0):
+        raise ValueError("--idle-seconds 仅用于独立后台，需要正整数秒数")
     if port is None:
         port = os.getenv("DOUBAO_CDP_PORT")
     if installed is not None:
@@ -133,7 +137,9 @@ def build_config(path_python=None, port=None, isolated=False, installed=None, ba
         server["env"] = {"DOUBAO_CDP_PORT": str(port), "DOUBAO_ISOLATED": "1" if isolated else "0"}
         if background:
             server["env"]["DOUBAO_DESKTOP"] = "background"
-            server["args"].append("--background-desktop")
+            server["args"].append("--managed-background" if managed_background else "--background-desktop")
+            if idle_seconds is not None:
+                server["args"].extend(["--idle-seconds", str(idle_seconds)])
     if os.getenv("DOUBAO_MCP_STATE_DIR"):
         state = os.path.abspath(os.path.expanduser(os.environ["DOUBAO_MCP_STATE_DIR"]))
         server.setdefault("env", {})["DOUBAO_MCP_STATE_DIR"] = state
@@ -239,12 +245,21 @@ def _check_config(cfg, created):
                 raise ValueError
             existing = entry.get("env", {})
             # cli() forces background mode even if the environment says otherwise.
-            if "--background-desktop" in args and env.get("DOUBAO_DESKTOP") != "background":
+            if ({"--background-desktop", "--managed-background"}.intersection(args)
+                    and env.get("DOUBAO_DESKTOP") != "background"):
+                raise ValueError
+            intended = cfg["mcpServers"]["doubao-client"]["args"]
+            if ("--managed-background" in args) != ("--managed-background" in intended):
+                raise ValueError
+            def timers(argv):
+                return [a.split("=", 1)[1] if "=" in a else argv[i + 1]
+                        for i, a in enumerate(argv) if a == "--idle-seconds" or a.startswith("--idle-seconds=")]
+            if timers(args) != timers(intended):
                 raise ValueError
             keys = ("DOUBAO_CDP_PORT", "DOUBAO_ISOLATED", "DOUBAO_DESKTOP", "DOUBAO_MCP_STATE_DIR")
             if any(existing.get(key) != env.get(key) for key in keys):
                 raise ValueError
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
             warn("已有配置无法确认或实例设置不一致，未连接。请用 --print-config 核对后再自检")
             return False
     if env.get("DOUBAO_ISOLATED") != "1":
@@ -290,12 +305,17 @@ def main(argv=None):
                         help="只使用独立实例，未设置端口时用 9333")
     parser.add_argument("--background-desktop", action="store_true",
                         help="使用后台桌面的独立实例，未设置端口时用 9444")
+    parser.add_argument("--managed-background", action="store_true",
+                        help="专用后台按需启动并在空闲时正常退出")
+    parser.add_argument("--idle-seconds", type=int, metavar="SECONDS",
+                        help="托管模式或普通后台 stdio 服务的空闲退出秒数")
     args = parser.parse_args(argv)
     if args.installed is not None and not args.print_config:
         parser.error("--installed 请与 --print-config 一起使用")
     try:
         cfg = build_config(port=args.port, isolated=args.isolated, installed=args.installed,
-                           background_desktop=args.background_desktop)
+                           background_desktop=args.background_desktop, managed_background=args.managed_background,
+                           idle_seconds=args.idle_seconds)
     except ValueError as exc:
         parser.error(str(exc))
     if args.print_config:

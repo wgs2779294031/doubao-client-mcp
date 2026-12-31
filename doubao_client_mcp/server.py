@@ -45,7 +45,7 @@ from .cloud_fetch import CloudFetchError
 from .cloud_transfer import transfer
 from . import jobs, turn, instances, rich, cloud_cache, usage, history_search, capabilities
 from .runtime import load_turn, save_turn, window_lock, port_number
-from . import deliveries, idle, queue_store, queueing, routing, workflows
+from . import deliveries, idle, managed, queue_store, queueing, routing, win_listener, workflows
 
 # Only legacy versions use initialize. Modern requests negotiate per request.
 SUPPORTED_PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
@@ -444,8 +444,8 @@ for _name in ("doubao_wait", "doubao_choose"):
     _SCHEMAS[_name]["task_id"] = _TID
 _SCHEMAS["doubao_launch"]["isolated"] = {"type": "boolean",
     "description": "默认遵循 MCP 配置。独立用户目录需单独登录，后台桌面始终使用独立目录。"}
-_SCHEMAS["doubao_launch"]["wait_ready"] = {"type": "integer", "minimum": 0, "maximum": 600, "default": 0,
-    "description": "仅限独立后台。端口接通后继续等界面就绪的秒数，默认只等待端口。"}
+_SCHEMAS["doubao_launch"]["wait_ready"] = {"type": "integer", "minimum": 0, "maximum": 600,
+    "description": "仅限独立后台。端口接通后等待界面就绪的秒数。托管模式冷启动默认 60 秒，其他情况默认 0。"}
 _register("doubao_tasks", "列出本机已登记的后台任务，不切换窗口，不读取对话正文。",
           {"limit": {"type": "integer", "default": 30}, "status": {"type": "string"}})
 _register("doubao_task", "读取已保存的任务。refresh 回到原会话收取进度或结果，cancel 尝试停止本轮，"
@@ -1387,19 +1387,102 @@ def _set_progress(reporter):
     _PROGRESS_LOCAL.reporter = reporter
 
 
+def _record_activity(port, owner=None):
+    if idle.record_activity(port, expected_owner=owner) and managed.seconds() is not None:
+        try:
+            managed.arm(managed.seconds(), port)
+        except Exception:
+            # A watcher failure must never turn a delivered answer into a retry.
+            try:
+                _log("后台计时器未就绪，已保留专用实例。下次窗口操作会重新检查。")
+            except (OSError, ValueError, AttributeError):
+                pass
+
+
 @contextmanager
 def _window(port, cancel=None):
+    """Bind managed activity only after readiness checks, before actual window use."""
+    owner = None
+
+    def bind(previous, pid):
+        nonlocal owner
+        current = instances.verified_identity(port)
+        if (previous is not None and current != previous) or current[0] != pid:
+            raise CDPError("操作前专用客户端已变化，请重新核验")
+        owner = current
+
+    managed_mode = managed.seconds() is not None
     with window_lock(port, cancel):
         try:
-            yield
+            yield bind if managed_mode else None
         finally:
-            idle.record_activity(port)
+            if not managed_mode or owner is not None:
+                _record_activity(port, owner)
+
+
+def _managed_call(port, name, args, cancel, fn, bind):
+    """Called under the same per-port lock as the operation. Never replay a send."""
+    if name in {"doubao_doctor", "doubao_status", "doubao_cloud_cache_clear"} or (
+            name == "doubao_task" and args.get("action") == "forget"):
+        return fn(args, cancel)
+    if name in {"doubao_ask", "doubao_ask_file"} and args.get("request_id") and jobs.has_request(args["request_id"]):
+        # The normal handler verifies the digest and reads the original receipt.
+        return fn(args, cancel)
+    if name in {"doubao_wait", "doubao_choose", "doubao_task"} and args.get("task_id"):
+        # Recheck under the lock: the first caller may have finished in the meantime.
+        # Keep the handler's validation and interrupted-send recovery intact.
+        job = jobs.get(args["task_id"])
+        unconfirmed = job.result["status"] == "dispatching" or not job.cid or not job.context.get("confirmed")
+        mismatch = name != "doubao_task" and args.get("conversation_id") and args["conversation_id"] != job.cid
+        if job.result["status"] in jobs.FINAL or mismatch or (args.get("action") != "recover" and unconfirmed):
+            return fn(args, cancel)
+    if port != port_number() or (name == "doubao_launch" and args.get("isolated") is False):
+        raise CDPError("托管模式只允许使用当前配置的独立后台实例")
+    previous = win_listener.identity(port)
+    if cancel and cancel():
+        raise CancelledError("已取消，未派发新操作")
+
+    def track_slow_start(result):
+        # The process may finish loading after our readiness budget. Track only
+        # a newly started, verified client, never a denied launch or a swap.
+        if (previous is None and result.get("started") and result.get("status") == "not_ready"
+                and result.get("desktop_verified") and result.get("isolated") and result.get("port") == port):
+            bind(None, result.get("pid"))
+
+    if name == "doubao_launch":
+        if previous is None and "wait_ready" not in args:
+            args = dict(args, wait_ready=60)
+        result = fn(args, cancel)
+        if result.get("ok"):
+            bind(previous, result.get("pid"))
+        else:
+            track_slow_start(result)
+        return result
+    if previous is None:
+        ready = tool_doubao_launch(port, True, cancel, wait_ready=60)
+        if not (ready.get("ok") and ready.get("usable") and ready.get("desktop_verified")
+                and ready.get("isolated") and ready.get("port") == port):
+            track_slow_start(ready)
+            return dict(ready, ok=False)
+        pid = ready.get("pid")
+    else:
+        pid = previous[0]
+    if cancel and cancel():
+        raise CancelledError("已取消，未派发新操作")
+    bind(previous, pid)
+    return fn(args, cancel)
 
 
 def _invoke(name, args, cancel=None):
     fn = DISPATCH[name]
-    if name not in CDP_TOOLS or (name == "doubao_task" and args.get("action","get") == "get"):
+    if _cached_call({"name": name, "arguments": args}):
         return fn(args, cancel)
+    if name not in CDP_TOOLS:
+        if name == "doubao_queue" and args.get("action") in ("stage", "forget"):
+            return fn(args, cancel)
+        # Protect the time between window operations, including local file writes.
+        with idle.lease(cancel):
+            return fn(args, cancel)
     # A terminal job needs neither a live desktop nor an isolated-instance probe.
     if name in ("doubao_task", "doubao_wait") and args.get("task_id") and args.get("action") != "forget":
         job = jobs.get(args["task_id"])
@@ -1407,7 +1490,9 @@ def _invoke(name, args, cancel=None):
                                                    or args["conversation_id"] == job.cid):
             return job.view()
     port = port_number(args.get("port") if name == "doubao_launch" else None)
-    with _window(port, cancel):
+    with _window(port, cancel) as bind:
+        if bind is not None:
+            return _managed_call(port, name, args, cancel, fn, bind)
         # CDP verifies the configured owner on every connection, including reconnects.
         return fn(args, cancel)
 
@@ -1608,9 +1693,11 @@ def cli():
     actions.add_argument("--release-if-idle", type=int, metavar="SECONDS",
                          help="只检查一次。空闲达到指定秒数后请求专用后台正常退出")
     parser.add_argument("--idle-seconds", type=int, metavar="SECONDS",
-                        help="仅后台 stdio 服务有效，运行期间按指定空闲秒数检查正常退出")
+                        help="托管模式的空闲秒数，或仅在普通后台 stdio 服务存活期间检查")
     parser.add_argument("--background-desktop", action="store_true",
                         help="使用 Windows 独立桌面和专用配置，默认端口 9444")
+    parser.add_argument("--managed-background", action="store_true",
+                        help="Windows 专用后台按需启动，默认空闲 1800 秒后正常退出，适用于单次命令和 stdio")
     actions.add_argument("--list-tools", action="store_true", help="输出工具 JSON Schema")
     actions.add_argument("--call", metavar="TOOL", help="调用一个工具，返回 JSON")
     params = parser.add_mutually_exclusive_group()
@@ -1619,20 +1706,28 @@ def cli():
     options = parser.parse_args()
     if options.call is None and (options.args is not None or options.args_file is not None):
         parser.exit(2, "--args 或 --args-file 需要与 --call 一起使用\n")
-    checking_idle = options.idle_seconds is not None or options.release_if_idle is not None
+    checking_idle = (options.managed_background or options.idle_seconds is not None
+                     or options.release_if_idle is not None)
     if checking_idle:
         try:
             instances.background_desktop()
         except ValueError as exc:
             parser.exit(2, _error_text(exc) + "\n")
-    if options.background_desktop or options.ensure_background or options.release_if_idle is not None:
+    if (options.background_desktop or options.managed_background or options.ensure_background
+            or options.release_if_idle is not None):
         os.environ["DOUBAO_DESKTOP"] = "background"
     if checking_idle:
         try:
             port_number()
         except ValueError as exc:
             parser.exit(2, _error_text(exc) + "\n")
-    if options.idle_seconds is not None:
+    if options.managed_background:
+        if sys.platform != "win32":
+            parser.exit(2, "--managed-background 仅支持 Windows 独立后台桌面\n")
+        if options.idle_seconds is not None and (options.idle_seconds <= 0 or options.stop_background
+                                                 or options.release_if_idle is not None):
+            parser.exit(2, "托管空闲秒数必须为正整数，不能与单次退出检查或停止命令一起使用\n")
+    elif options.idle_seconds is not None:
         if (options.idle_seconds <= 0 or options.call is not None or options.list_tools
                 or options.login or options.stop_background or options.ensure_background
                 or options.release_if_idle is not None or sys.platform != "win32"
@@ -1640,6 +1735,12 @@ def cli():
             parser.exit(2, "--idle-seconds 仅用于 Windows 独立后台 stdio 服务，需要正整数秒数\n")
     if options.release_if_idle is not None and options.release_if_idle <= 0:
         parser.exit(2, "--release-if-idle 需要正整数秒数\n")
+    timeout = (options.idle_seconds or managed.DEFAULT_SECONDS) if options.managed_background else None
+    with managed.session(timeout):
+        return _run_cli(options)
+
+
+def _run_cli(options):
     if options.login or options.stop_background or options.ensure_background or options.release_if_idle:
         from . import lifecycle
         try:
@@ -1649,6 +1750,9 @@ def cli():
                 out = _invoke("doubao_launch", {"wait_ready": 60})
             else:
                 out = lifecycle.manage(options.login)
+                if options.login and out.get("ok") and managed.seconds() is not None:
+                    with window_lock(port_number()):
+                        _record_activity(port_number())
         except Exception as exc:
             out = {"ok": False, "error": _error_text(exc)}
         print(json.dumps(out, ensure_ascii=False, indent=2), flush=True)
@@ -1659,7 +1763,7 @@ def cli():
         print(json.dumps(TOOLS, ensure_ascii=False, indent=2))
         return
     if options.call is None:
-        with idle.watch(options.idle_seconds):
+        with idle.watch(None if options.managed_background else options.idle_seconds):
             serve()
         return
     name = options.call

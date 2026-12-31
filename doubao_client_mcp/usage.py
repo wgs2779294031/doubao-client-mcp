@@ -37,11 +37,12 @@ def _model_label(model):
 
 
 @contextlib.contextmanager
-def _db():
-    # Allow competing hosts time to commit on slow disks. This separate
-    # database never holds the window lock, and failures remain non-fatal.
+def _db(*, recording=False):
+    # A counter is written after the reply, outside the window lock. Allow
+    # the same busy timeout as the task database while competing hosts commit.
+    # Keep the short timeout for interactive reports and explicit clears.
     with _LOCK:
-        db = sqlite3.connect(str(runtime.state_dir() / "usage.sqlite3"), timeout=3)
+        db = sqlite3.connect(str(runtime.state_dir() / "usage.sqlite3"), timeout=10 if recording else 3)
         try:
             with db:
                 db.execute("""CREATE TABLE IF NOT EXISTS usage (
@@ -64,7 +65,7 @@ def record(tool, status, seconds, model=""):
         bucket = ("success" if status in _SUCCESS else "running" if status in _PENDING
                   else "cancelled" if status == "cancelled" else "failed")
         row = (_today().isoformat(), tool, _model_label(model), bucket, round(duration * 1000))
-        with _db() as db:
+        with _db(recording=True) as db:
             db.execute("""INSERT INTO usage VALUES(?,?,?,?,1,?)
                 ON CONFLICT(day,tool,model,bucket) DO UPDATE SET
                 requests=requests+1, elapsed_ms=elapsed_ms+excluded.elapsed_ms""", row)

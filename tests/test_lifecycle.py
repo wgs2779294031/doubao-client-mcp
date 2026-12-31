@@ -1,14 +1,16 @@
 """No real Windows access or process lifecycle requests in this module."""
 from contextlib import nullcontext
+from concurrent.futures import ThreadPoolExecutor
 import io
 import os
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import Mock, patch, call
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from doubao_client_mcp import lifecycle as life, server
+from doubao_client_mcp import idle, lifecycle as life, server
 
 
 class ClientLifecycle(unittest.TestCase):
@@ -117,11 +119,62 @@ class ClientLifecycle(unittest.TestCase):
         self.exit.assert_not_called()
         self.session.assert_not_called()
 
+    def test_before_request_after_last_check_or_never(self):
+        claim = Mock()
+        for target, method, value in ((life.jobs, "has_unfinished", True), (self.client, "ev", False),
+                                      (self.client, "choices", ["choice"]),
+                                      (self.client, "task_state", {"working": True})):
+            with patch.object(target, method, return_value=value), self.assertRaises(life.CDPError):
+                life._close(9444, self.ref, before_request=claim)
+        self.desktop.ensure_single_window.side_effect = life.CDPError("native dialog")
+        with self.assertRaises(life.CDPError):
+            life._close(9444, self.ref, before_request=claim)
+        self.desktop.ensure_single_window.side_effect = None
+        self.proof.side_effect = [self.ref, (187, 692)]
+        with self.assertRaises(life.OwnerChanged):
+            life._close(9444, self.ref, before_request=claim)
+        claim.assert_not_called()
+        self.exit.assert_not_called()
+        self.proof.side_effect = None
+        claim.side_effect = life.CDPError("cancelled or stale")
+        with self.assertRaises(life.CDPError):
+            life._close(9444, self.ref, before_request=claim)
+        self.exit.assert_not_called()
+        order = Mock()
+        order.attach_mock(self.proof, "proof")
+        order.attach_mock(self.exit, "request")
+        self.owner.return_value = None
+        life._close(9444, self.ref, before_request=order.claim)
+        self.assertEqual(order.mock_calls, [call.proof(9444), call.proof(9444), call.claim(), call.request()])
+
     def test_receipt_or_identity_changed(self):
         self.proof.side_effect = [self.ref, (self.ref[0], 992)]
         with self.assertRaises(life.CDPError):
             life.manage(False)
         self.exit.assert_not_called()
+
+    def test_idle_claim_on_desktop_worker(self):
+        # Exercise the actual idle -> lifecycle -> SQLite callback path across
+        # threads. Only the simulated Windows request can remove the listener.
+        build = Path(__file__).resolve().parents[1] / "build"
+        build.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=str(build)) as folder, \
+                patch.dict(os.environ, DOUBAO_MCP_STATE_DIR=folder, DOUBAO_MCP_LOCK_DIR=folder), \
+                patch.object(idle, "sys", platform="win32"), \
+                patch.object(idle, "monotonic", return_value=100) as clock, \
+                patch.object(life.instances, "check_update_safe"), ThreadPoolExecutor(1) as pool:
+            self.desktop.on_desktop.side_effect = lambda port, fn: pool.submit(fn).result()
+            self.exit.side_effect = lambda: setattr(self.owner, "return_value", None)
+            self.assertEqual(idle.release_if_idle(60)["status"], "tracking")
+            clock.return_value = 160
+            for target, method, value in [(life.jobs, "has_unfinished", True), (self.client, "ev", False),
+                                          (self.client, "blocking_dialog", {"text": "unsaved"})]:
+                with patch.object(target, method, return_value=value):
+                    self.assertEqual(idle.release_if_idle(60)["status"], "busy")
+            self.exit.assert_not_called()
+            result = idle.release_if_idle(60, expected_owner=self.ref)
+            self.assertTrue(result["stopped"])
+            self.exit.assert_called_once_with()
 
     def test_busy_draft_modal_or_extra_page(self):
         for method, value in (

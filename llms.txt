@@ -1,6 +1,6 @@
 # doubao-client-mcp
 
-> Windows 豆包桌面客户端的非官方 MCP stdio 服务。当前版本 2.2.0，提供 32 个工具，通过本机 CDP 操作真实客户端，支持独立桌面、异步任务、多模型汇总、来源比对、素材归档和云电脑文件取回。
+> Windows 豆包桌面客户端的非官方 MCP stdio 服务。当前版本 2.2.1，提供 32 个工具，通过本机 CDP 操作真实客户端，支持独立桌面、异步任务、多模型汇总、来源比对、素材归档和云电脑文件取回。
 
 ## 入口
 
@@ -13,6 +13,8 @@
 ## 使用
 
 安装 `python -m pip install -U doubao-client-mcp`。在 Windows 桌面手动运行一次 `doubao-client-mcp --login`，在专用窗口登录。配置 MCP 的 command 为 `doubao-client-mcp`，args 为 `["--background-desktop"]`。首次登录、宿主、命令行应使用相同端口和状态目录。直接调用使用 `--call TOOL --args-file ARGUMENTS.json`，完整参数以 `--list-tools` 为准。
+
+需要按需启动及自动退出时，配置 `args` 为 `["--managed-background"]`，单次命令也可使用同一选项。默认空闲 1800 秒后检查正常退出。托管模式下单独诊断、列工具和查询本机回执不唤醒客户端。冷启动等待就绪，忙碌、未收任务、弹窗或升级时保留现场。
 
 ## 操作顺序
 

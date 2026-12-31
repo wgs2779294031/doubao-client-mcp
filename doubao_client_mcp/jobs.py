@@ -103,6 +103,13 @@ def reserve(arguments, request_id=""):
         return _read(row), False
 
 
+def has_request(request_id):
+    """Check only for a cached key. The caller still verifies the payload in reserve()."""
+    with _store() as db:
+        return db.execute("SELECT 1 FROM jobs WHERE port=? AND client_key=?",
+                          (port_number(), request_id)).fetchone() is not None
+
+
 def get(task_id):
     with _store() as db:
         row = db.execute("SELECT * FROM jobs WHERE port=? AND id=?",
