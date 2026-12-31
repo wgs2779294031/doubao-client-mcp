@@ -15,6 +15,8 @@ from . import idle, instances, runtime, win_listener
 from .cdp_client import CDPError
 
 DEFAULT_SECONDS = 1800
+# The port can be live well before a cold Windows client has an input box.
+COLD_READY_SECONDS = 120
 _seconds = None
 
 
@@ -31,6 +33,13 @@ def session(timeout):
 
 def seconds():
     return _seconds
+
+
+def track_slow_start(bind, previous, result, port):
+    """A verified new process may finish loading after the caller's budget."""
+    if (bind is not None and previous is None and result.get("started") and result.get("status") == "not_ready"
+            and result.get("desktop_verified") and result.get("isolated") and result.get("port") == port):
+        bind(None, result.get("pid"))
 
 
 @lru_cache(maxsize=1)

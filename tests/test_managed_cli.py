@@ -83,7 +83,7 @@ class ManagedCLI(unittest.TestCase):
         with patch.object(server, "window_lock", lock), patch.object(server, "tool_doubao_launch", start), \
                 patch.dict(server.DISPATCH, doubao_ask=ask):
             self.cli("--call", "doubao_ask", "--args", '{"question":"test"}')
-        self.assertEqual(events, [("lock", 9444, True), ("start", 60), ("ask", "test"), "unlock"])
+        self.assertEqual(events, [("lock", 9444, True), ("start", 120), ("ask", "test"), "unlock"])
         self.record.assert_called_once_with(9444, expected_owner=(7, 123))
         self.arm.assert_called_once_with(1800, 9444)
 
@@ -144,6 +144,37 @@ class ManagedCLI(unittest.TestCase):
                 self.cli("--call", "doubao_launch", "--args", json.dumps(args))
                 self.launch.assert_called_once()
                 self.assertEqual(self.status.call_count, int(waits))
+
+    def test_slow_cold_start_waits_for_input_but_explicit_timeout_wins(self):
+        for args, code in (({}, 0), ({"wait_ready": 60}, 1)):
+            with self.subTest(args=args), patch.object(server.time, "monotonic", return_value=0.) as clock, \
+                    patch.object(server.time, "sleep"):
+                def status():
+                    if not clock.return_value:
+                        clock.return_value = 73.
+                        return dict(port=9444, loading=True, usable=False)
+                    return dict(port=9444, logged_in=True, usable=True, desktop_verified=True)
+                self.status.side_effect = status
+                out = json.loads(self.cli("--call", "doubao_launch", "--args", json.dumps(args), code=code))
+                self.assertEqual(out["status"], "not_ready" if code else "ready")
+        self.assertEqual(self.launch.call_count, 2)
+
+    def test_managed_ensure_and_queue_respect_caller_budget(self):
+        with patch.object(server, "_invoke", return_value={"ok": True}) as dispatch:
+            self.cli("--ensure-background")
+            dispatch.assert_called_once_with("doubao_launch", {"wait_ready": 120})
+        runner = server.queueing.Runner(server, 300, None)
+        timeout = dict(ok=False, status="not_ready", port=9444, started=True, pid=7,
+                       desktop_verified=True, isolated=True)
+        with patch.dict(os.environ, DOUBAO_DESKTOP="background"), managed.session(1800), \
+                patch.object(idle, "sys", platform="win32"), \
+                patch.object(server, "tool_doubao_launch", return_value=timeout) as launch:
+            for budget, expected in ((300, 120), (9, 9)):
+                with patch.object(runner, "budget", return_value=budget), server._window(9444) as bind:
+                    self.assertEqual(runner._ready(True, bind)["status"], "not_ready")
+                launch.assert_called_with(9444, True, None, expected)
+        self.assertEqual(self.arm.call_count, 2)
+        self.client.assert_not_called()
 
     def test_ensure_arms_only_after_successful_activity_record(self):
         self.cli("--ensure-background", "--idle-seconds", "19")

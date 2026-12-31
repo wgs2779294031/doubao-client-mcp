@@ -2,7 +2,7 @@
 import math
 import time
 
-from . import instances, jobs, queue_store, win_listener
+from . import instances, jobs, managed, queue_store, win_listener
 from .cdp_client import CancelledError
 from .config import background_desktop, port_number
 from .runtime import window_lock
@@ -42,8 +42,10 @@ class Runner:
             else:
                 instances.verified_identity(port)
             return None
-        r = self.api.tool_doubao_launch(port, True, self.cancel, min(60, self.budget()))
+        wait = managed.COLD_READY_SECONDS if bind is not None and previous is None else 60
+        r = self.api.tool_doubao_launch(port, True, self.cancel, min(wait, self.budget()))
         if not r.get("ok") or not r.get("usable") or not r.get("desktop_verified"):
+            managed.track_slow_start(bind, previous, r, port)
             return dict(ok=False, status=r.get("status", "unavailable"),
                         error=r.get("error") or "后台客户端尚未就绪")
         if bind is not None:
