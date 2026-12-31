@@ -1,5 +1,5 @@
 """Offline tests, with a separate synthetic usage database for each test."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 import datetime
 import json
 import os
@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -76,6 +77,29 @@ class UsageTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT COUNT(*), SUM(requests) FROM usage").fetchone(), (1, 12))
         finally:
             conn.close()
+
+    def test_slow_competing_commit_keeps_counter(self):
+        self.assertTrue(usage.record("doubao_ask", "done", 1))
+        writer = sqlite3.connect(str(self.file))
+        self.addCleanup(writer.close)
+        writer.execute("BEGIN IMMEDIATE")
+        started = threading.Event()
+
+        def record():
+            started.set()
+            return usage.record("doubao_ask", "done", 1)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(record)
+            try:
+                self.assertTrue(started.wait(5))
+                # Slow disks can hold the database beyond the old 3-second limit.
+                done, _ = wait([pending], timeout=3.6)
+                self.assertFalse(done)
+            finally:
+                writer.rollback()
+            self.assertTrue(pending.result(timeout=10))
+        self.assertEqual(usage.report()["totals"]["requests"], 2)
 
     def test_fault(self):
         self.file.write_bytes(b"not-a-database")

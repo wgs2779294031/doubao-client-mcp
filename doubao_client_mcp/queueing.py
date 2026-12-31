@@ -31,17 +31,23 @@ class Runner:
         self.budget()
         return False
 
-    def _ready(self, check):
+    def _ready(self, check, bind=None):
         if not background_desktop():
             return None  # A foreground profile may be connected manually, never auto-launch it.
         port = port_number()
-        if not check and win_listener.identity(port) is not None:
-            instances.verified_identity(port)
+        previous = win_listener.identity(port) if not check or bind is not None else None
+        if not check and previous is not None:
+            if bind is not None:
+                bind(previous, previous[0])
+            else:
+                instances.verified_identity(port)
             return None
         r = self.api.tool_doubao_launch(port, True, self.cancel, min(60, self.budget()))
         if not r.get("ok") or not r.get("usable") or not r.get("desktop_verified"):
             return dict(ok=False, status=r.get("status", "unavailable"),
                         error=r.get("error") or "后台客户端尚未就绪")
+        if bind is not None:
+            bind(previous, r.get("pid"))
         self.budget()
         return None
 
@@ -56,7 +62,7 @@ class Runner:
                 return None
             try:
                 self.budget()
-                with self.api._window(port_number(), self._waiting):
+                with self.api._window(port_number(), self._waiting) as bind:
                     job = lookup()
                     if job:
                         state = job.result["status"]
@@ -69,7 +75,7 @@ class Runner:
                                         hint="用 doubao_task 的 recover 指定原会话核对，勿重发")
                     elif dispatch is None:
                         return None
-                    unavailable = self._ready(retry or job is None)
+                    unavailable = self._ready(retry or job is None, bind)
                     if unavailable:
                         return dict(unavailable, task_id=job.id if job else None)
                     if not job:

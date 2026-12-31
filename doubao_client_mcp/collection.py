@@ -48,7 +48,7 @@ def _retrieve(item, kind, number, qid, args, budget, cancel, api, follow_up=None
     if prior:
         return prior
     runner = queueing.Runner(api, budget(), cancel)
-    with api._window(port_number(), runner._waiting):
+    with api._window(port_number(), runner._waiting) as bind:
         # Another process can finish the same download while this caller waits.
         prior = cached()
         if prior:
@@ -65,7 +65,7 @@ def _retrieve(item, kind, number, qid, args, budget, cancel, api, follow_up=None
             if attempt and attempt != args.get("retry_download"):
                 return dict(ok=False, status="check_download", retry_id=attempt,
                             hint="请先检查本地目录与云端会话。确认需要重试后，将本次 retry_id 传给 retry_download")
-        ready = runner._ready(False)
+        ready = runner._ready(False, bind)
         if ready:
             return ready
         remaining = budget()

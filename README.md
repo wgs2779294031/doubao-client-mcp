@@ -11,6 +11,7 @@ Unofficial MCP server for the Doubao desktop client on Windows. It operates a re
 
 | 你想做什么 | 设置 | 实际效果 |
 | --- | --- | --- |
+| 调用时启动，用完自动退出 | `--managed-background` | 专用后台桌面，默认空闲 30 分钟后检查退出。适用于单次命令和 MCP 服务 |
 | 一边用电脑，一边让智能体调用豆包 | `DOUBAO_DESKTOP=background` | 使用 Windows 独立桌面、专用用户目录和独立端口。首次需要手动登录一次 |
 | 观察专用客户端里的操作 | `DOUBAO_ISOLATED=1` | 独立用户目录，窗口仍在当前桌面，默认端口 9333 |
 | 沿用以前的主窗口 | 不设上面两个选项 | 默认连接 9222。切换对话、打开菜单等操作会反映在你自己的豆包上 |
@@ -44,12 +45,27 @@ python -m doubao_client_mcp --ensure-background
 python -m doubao_client_mcp --stop-background
 ```
 
-- `--ensure-background` 复用现有专用实例，若未启动则按需拉起。端口就绪后最多再等 60 秒，确认同一个进程已登录、能够输入且桌面归属正确，返回 `status: "ready"` 和 `usable: true`。MCP 后台配置可调用 `doubao_launch` 并传 `{"wait_ready":60}`。省略或传 0 仍只等调试端口。
+- `--ensure-background` 复用现有专用实例，若未启动则按需拉起。端口就绪后最多再等 60 秒，确认同一个进程已登录、能够输入且桌面归属正确，返回 `status: "ready"` 和 `usable: true`。MCP 后台配置可调用 `doubao_launch` 并传 `{"wait_ready":60}`。托管模式冷启动时省略该参数默认等 60 秒，其他情况默认只等端口。显式传 0 始终只等端口。
 - 遇到 `login_required` 请在本机手动登录，`blocked` 表示有弹窗或选项待处理，`not_ready` 时先检查状态。不要因为就绪超时而切换到主窗口或重复启动。
 - 后台默认使用 9444。自定义端口时，在首次登录前设置 `$env:DOUBAO_CDP_PORT = "9555"`，并在 MCP 配置中使用相同值。不同端口对应不同用户目录。
 - `--login` 与 `--stop-background` 仅供本机命令行使用。退出会检查未收取的任务、草稿、附件和弹窗，并核验进程已退出。普通主实例不在管理范围内。
 - 多个实例共用客户端安装目录。豆包自身的更新程序可能退出其他窗口。启动前会检查已知的待更新标记，发现风险且其他豆包仍在运行时停止新启动。若提示更新，先保存工作，正常退出其他实例。更新结束后先用 `doubao_status` 核验。新版更新机制可能变化，检查无法覆盖所有更新情形。
 - 专用实例需要重新登录时可用 `--login`。若同端口已有其他前台独立实例，先在该实例正常退出。锁屏、权限受限、启动器改版或页面未加载完都可能导致核验失败。
+
+### 按需启动与空闲退出
+
+首次登录后，给每次单独的命令加上 `--managed-background`，或在 MCP 服务器的 `args` 中设置它。该选项已包含独立后台桌面。以下示例先读取模型菜单，再做一次诊断。第二条命令不会刷新空闲计时。
+
+```powershell
+doubao-client-mcp --managed-background --call doubao_models
+doubao-client-mcp --managed-background --call doubao_doctor
+```
+
+- 需要窗口的请求会按需启动专用实例，等待就绪后执行原操作。已有窗口时复用。仅列出工具、查询本地回执、`doubao_status` 或 `doubao_doctor` 不会启动客户端。首次登录和重新登录仍需本人执行 `--login`。
+- 完成窗口操作后，单次命令或 MCP 服务可以退出。隐藏计时进程继续观察同一个专用客户端，客户端结束时它也结束。只启动 MCP 服务或只查状态不会创建计时器。无需安装系统服务、定时任务或开机项。
+- 默认空闲 1800 秒。可用 `--managed-background --idle-seconds 900` 改成 15 分钟。同一端口的各个调用方应使用相同的状态目录和时长。最近一次托管窗口操作的时长设置生效，检查间隔最长 30 秒，正常退出还需要少量时间。
+- 工具会等待正在操作窗口的调用，保护队列与多步任务的处理间隙。还有未收取或送达不明的任务、正在生成、草稿、附件、弹窗、更新风险或归属不明时保留现场。排除阻塞后会复查。若已发出退出请求但未确认成功，新的有效操作前不会重试。不会强制结束、确认弹窗或切换到主窗口。
+- 本机状态目录下的 `background/managed-<端口>.json` 记录最近一次计时状态变化。例如 `tracking` 表示计时，`in_use` 或 `busy` 表示暂缓，`stopped` 表示正常退出已确认。此记录可能滞后。若宿主会清理全部子进程，计时器也可能随之结束，下一次托管窗口操作会重新检查。
 
 ### MCP 配置
 
@@ -71,7 +87,7 @@ python -m doubao_client_mcp --stop-background
 }
 ```
 
-源码用户可运行 `python install.py --print-config --background-desktop` 输出当前 Python 和源码路径的配置。加上 `--installed` 则使用已安装的命令。只打印配置时不会安装依赖、写文件或连接豆包。运行 `python install.py --background-desktop` 会检查依赖和客户端，首次生成 `mcp.local.json`，已有文件会保留。
+需要自动管理时，将示例里的 `args` 改为 `["--managed-background"]`。源码用户可运行 `python install.py --print-config --managed-background --idle-seconds 1800` 输出配置。普通后台使用 `--background-desktop`。加上 `--installed` 则使用已安装的命令。只打印配置时不会安装依赖、写文件或连接豆包。运行 `python install.py --managed-background` 会检查依赖和客户端，首次生成 `mcp.local.json`，已有文件会保留，需要自行合并配置。
 
 ### 试一次对话
 
@@ -142,7 +158,7 @@ python -m doubao_client_mcp --call doubao_wait --args-file .\wait.json
 ## 模型选择和空闲退出
 
 - 用 `doubao_route` 查看当前菜单下的建议模型及理由。只读菜单，不发问题。普通对话可能只提供“快速”和“专家”，工作任务菜单可能列出具体模型。发送时在 `doubao_ask` 或队列项里传 `strategy`，可选 `auto`、`fast`、`reasoning`、`code`、`research`、`balanced`。这些是基于本地文字和菜单标签的建议，不能保证模型能力、价格或联网。设置 `preferred` 可限定有序模型全名列表，无法唯一匹配时停止。显式 `model` 与策略互斥。不设置时保持原有选模方式。
-- 需要节省内存时，可为 Windows 后台 MCP 服务添加 `--background-desktop --idle-seconds 1800`，或单次检查 `--release-if-idle 1800`。默认不开启。计时从最近一次后台操作或首次核验开始，按专用进程跨宿主共享。检查只在服务运行时进行，遇到草稿、附件、弹窗、升级风险、未收取任务或归属不确定时保留实例。正常退出后可按需重新启动。不会安装系统服务或计划任务。
+- 希望单次命令结束后继续计时，使用[托管后台](#按需启动与空闲退出)。原有的 `--background-desktop --idle-seconds 1800` 仅在 stdio 服务存活期间检查。只检查一次可用 `--release-if-idle 1800`。不启用上述选项时，普通后台本身不会创建计时器。
 
 ## 让豆包分头处理，再收回结果
 

@@ -122,6 +122,30 @@ class InstallTests(unittest.TestCase):
             self.assertFalse(install._check_config(install.build_config(background_desktop=True), False))
             child.assert_not_called()
 
+    def test_managed_configuration(self):
+        cfg = self.printed("--managed-background", "--idle-seconds", "120", "--port", "9445")
+        self.assertEqual(cfg["args"][1:], ["--managed-background", "--idle-seconds", "120"])
+        self.assertEqual(cfg["env"], dict(DOUBAO_ISOLATED="1", DOUBAO_DESKTOP="background",
+                                         DOUBAO_CDP_PORT="9445"))
+        with patch.object(install.shutil, "which", return_value=sys.executable):
+            self.assertEqual(self.printed("--installed", "--managed-background")["args"],
+                             ["--managed-background"])
+        for options in (["--managed-background", "--port", "9222"], ["--idle-seconds", "120"],
+                        ["--managed-background", "--idle-seconds", "0"]):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                self.printed(*options)
+
+    def test_preserved_config_must_match_managed_mode_and_timeout(self):
+        cfg = install.build_config(managed_background=True, idle_seconds=90)
+        prior = cfg["mcpServers"]["doubao-client"]
+        for args in (["--background-desktop"], ["--managed-background", "--idle-seconds"],
+                     ["--managed-background", "--idle-seconds=80"], ["--managed-background"]):
+            old = json.dumps({"mcpServers": {"doubao-client": dict(prior, args=args)}})
+            with patch("builtins.open", mock_open(read_data=old)), patch.object(install.subprocess, "run") as run, \
+                    redirect_stdout(io.StringIO()):
+                self.assertFalse(install._check_config(cfg, False))
+                run.assert_not_called()
+
     def test_invalid_background(self):
         for env, args in [({}, ["--background-desktop", "--port", "9222"]),
                           ({"DOUBAO_CDP_PORT": "9222"}, ["--background-desktop"]),

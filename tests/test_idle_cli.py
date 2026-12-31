@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -37,7 +37,7 @@ class IdleCLI(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(dir=str(build))
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.close = Mock()
+        self.close = Mock(side_effect=lambda port, owner, *, before_request: before_request())
         self.serve = Mock()
         self.owner = Mock(return_value=(7, 123))
         self.clock = Mock(return_value=159.0)
@@ -110,7 +110,7 @@ class IdleCLI(unittest.TestCase):
             self.clock.return_value = 160
             self.assertEqual(check(), "stopped")
             self.assertEqual(check(), "attempted")
-            self.close.assert_called_once_with(9444, (7, 123))
+            self.close.assert_called_once_with(9444, (7, 123), before_request=ANY)
             update.assert_called_once()
         self.serve.assert_not_called()
 
@@ -127,6 +127,19 @@ class IdleCLI(unittest.TestCase):
         self.assertFalse(out["ok"])
         self.assertTrue(out["error"])
         self.close.assert_not_called()
+
+    def test_preflight_refusal_reports_no_exit_then_rechecks(self):
+        with patch.object(instances, "check_update_safe"):
+            self.assertEqual(json.loads(self.cli("--release-if-idle", "60"))["status"], "tracking")
+            self.clock.return_value = 220
+            request = self.close.side_effect
+            self.close.side_effect = idle.CDPError("draft")
+            refused = json.loads(self.cli("--release-if-idle", "60", code=1))
+            self.assertEqual(refused["status"], "busy")
+            self.assertFalse(refused["ok"])
+            self.assertFalse(refused["stopped"])
+            self.close.side_effect = request
+            self.assertTrue(json.loads(self.cli("--release-if-idle", "60"))["stopped"])
 
     def test_running_profile_allowed_but_upgrades_blocked(self):
         exe = self.root / "install" / "app" / "Doubao.exe"

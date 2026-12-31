@@ -107,7 +107,11 @@ def _idle(db, login):
         raise CDPError("有草稿、附件、弹窗或页面未就绪，未退出")
 
 
-def _close(port, identity, login=False):
+class OwnerChanged(CDPError):
+    """The listener changed before a shutdown request was sent."""
+
+
+def _close(port, identity, login=False, *, before_request=None):
     background = background_desktop()
     if login == background or not identity or port == 9222:
         raise CDPError("仅允许管理已核验的后台客户端或它的专用登录窗口")
@@ -116,13 +120,15 @@ def _close(port, identity, login=False):
 
     def shutdown():
         if instances.verified_identity(port) != identity:
-            raise CDPError("目标进程已变化，未退出")
+            raise OwnerChanged("目标进程已变化，未退出")
         with _single_client(identity) as request:
             with DoubaoCDP(port=port) as db:
                 _idle(db, login)
             desktop.ensure_single_window(port, identity[0], background)
             if instances.verified_identity(port) != identity:
-                raise CDPError("退出前客户端已变化，未退出")
+                raise OwnerChanged("退出前客户端已变化，未退出")
+            if before_request is not None:
+                before_request()
             request()
 
     with win_listener.watch_exit(identity) as exited:
