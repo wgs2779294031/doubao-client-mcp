@@ -67,6 +67,25 @@ doubao-client-mcp --managed-background --call doubao_doctor
 - 工具会等待正在操作窗口的调用，保护队列与多步任务的处理间隙。还有未收取或送达不明的任务、正在生成、草稿、附件、弹窗、更新风险或归属不明时保留现场。排除阻塞后会复查。若已发出退出请求但未确认成功，新的有效操作前不会重试。不会强制结束、确认弹窗或切换到主窗口。
 - 本机状态目录下的 `background/managed-<端口>.json` 记录最近一次计时状态变化。例如 `tracking` 表示计时，`in_use` 或 `busy` 表示暂缓，`stopped` 表示正常退出已确认。此记录可能滞后。若宿主会清理全部子进程，计时器也可能随之结束，下一次托管窗口操作会重新检查。
 
+### 查看后台是否在运行
+
+想知道「还要多久才退出」「哪些任务还没收取」时，在同一个端口和数据目录执行以下命令。它只读 Windows 专用后台，不启动或关闭客户端，不重置计时，不写调用统计，也不打开主窗口。
+
+```powershell
+doubao-client-mcp --managed-background --call doubao_background_status
+```
+
+| 返回字段 | 如何判断 |
+| --- | --- |
+| `status`、`desktop_verified`、`logged_in`、`usable` | `ready` 表示已确认该后台可用。`login_required` 需要本人登录，`loading` 先等加载，`disconnected` 表示已核对进程但未能确认调试连接。`changed` 或 `unverified` 应先核对归属。未知布尔值为 `null` |
+| `profile_processes` | 未监听时才检查专用配置。`no_listener` 表示仍有客户端进程，`residual_helpers` 表示只检测到辅助进程，通常可稍后复查。`process_check_failed` 表示无法确认。不要据此强制结束进程 |
+| `timer.remaining_seconds` | 按最后一次有效窗口操作和实际生效的 `timeout_seconds` 计算。倒计时到 0 表示达到检查条件，仍需复查任务和界面。当前命令传入的 `configured_seconds` 不会修改已有计时 |
+| `timer.state` | `tracking` 计时中，`due` 已到检查时间，`inactive` 无计时，`detaching` 计时器仍在收尾。`unmanaged` 没有托管策略，`unbound` 没有匹配的策略，`watcher_missing` 计时进程缺失，`invalid_activity` 活动记录无效，`unknown` 无法核对。`attempted` 表示退出已尝试，先核对进程 |
+| `blockers`、`timer.last_blocker` | 前者列出当前可确认的任务占用、弹窗等情况。后者是本轮空闲期间上次退出检查记录的原因，例如草稿、附件、正在生成或升级风险。条件可能已变化，空列表也不能作为退出许可 |
+| `tasks` | `known` 为真时，`uncollected` 为非终态回执及去重后的待恢复记录总数。`running`、`waiting`、`uncertain`、`pending_turns` 分别表示回执仍在运行、等待选择或处理、送达待核对、独立恢复记录。回执可能落后于页面。`tasks.queues.queued` 是尚未绑定回执的队列项数，单独统计 |
+
+默认各列出至多 10 条任务和队列明细。传入 `{"limit":0,"probe":false}` 可只看计数和进程计时，跳过页面和残留进程检查。此时 `offline` 仅表示未监听。详细结果不含问题、回答或页面文字，但任务号仍应留在本机。`tasks.known` 为假时不要把未读到的任务当作零。工具不会帮你收取回复或选择选项。
+
 ### MCP 配置
 
 把下面的服务器条目合并到 MCP 宿主的配置，重新加载宿主。若宿主找不到命令，使用 `Get-Command doubao-client-mcp` 显示的完整路径。
@@ -236,11 +255,11 @@ doubao-client-mcp --background-desktop --call doubao_panel --args-file args.json
 - 用 `doubao_queue` 的 `get` 和返回的 `queue_request_id` 可查看派发记录。流程不额外保存待发问题。遗忘主队列会连带清除汇总队列和下载进度，保留任务回执和文件。再用原请求号会重新派发。
 - `doubao_assets` 和 `doubao_cloud_run` 要求 `dest` 为本机绝对目录。产物按 `类型/队列号/四位序号` 分开存放，`manifest.json` 记录文件名、大小和 SHA-256。`downloads` 逐项列出结果，`artifacts` 列出文件。重试时会核对已有清单和文件，发生变动时保留现场。请先核实来源和内容再打开文件。
 
-## 32 个工具
+## 33 个工具
 
 | 用途 | 工具 |
 | --- | --- |
-| 启动和诊断 | `doubao_launch`、`doubao_status`、`doubao_doctor` |
+| 启动和诊断 | `doubao_launch`、`doubao_status`、`doubao_doctor`、`doubao_background_status` |
 | 多模型、调研与批量交付 | `doubao_panel`、`doubao_research`、`doubao_assets`、`doubao_cloud_run` |
 | 对话、附件、续等与回答选项 | `doubao_ask`、`doubao_ask_file`、`doubao_wait`、`doubao_choose` |
 | 查看任务和调度 | `doubao_task`、`doubao_tasks`、`doubao_batch`、`doubao_collect`、`doubao_compare`、`doubao_queue`、`doubao_resume` |

@@ -56,7 +56,8 @@ def _db(*, recording=False):
 
 def record(tool, status, seconds, model=""):
     """Count one MCP call by its returned state; returns False when unavailable."""
-    if not enabled() or tool == "doubao_usage" or not isinstance(tool, str) or not _TOOL.fullmatch(tool):
+    if (not enabled() or not isinstance(tool, str) or not _TOOL.fullmatch(tool)
+            or tool in {"doubao_usage", "doubao_background_status"}):
         return False
     try:
         duration = float(seconds)

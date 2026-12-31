@@ -133,7 +133,7 @@ def release_if_idle(seconds, cancel=None, *, expected_owner=None):
         if expected_owner is not None and expected_owner != owner:
             return result("detached")
         if _leased(port):
-            return result("in_use")
+            return dict(result("in_use"), reason="lease")
         claimed = False
 
         def before_request():
@@ -161,6 +161,7 @@ def release_if_idle(seconds, cancel=None, *, expected_owner=None):
                 raise
             claimed = True
 
+        reason = "check_failed"
         try:
             if instances.verified_identity(port) != owner:
                 raise lifecycle.OwnerChanged("后台实例已变化，未退出")
@@ -168,7 +169,11 @@ def release_if_idle(seconds, cancel=None, *, expected_owner=None):
             if status:
                 return result(status)
             check_cancel()
-            instances.check_update_safe(*instances._target(port, True, None))
+            target = instances._target(port, True, None)
+            # Includes both pending updates and an inconclusive update check.
+            reason = "update"
+            instances.check_update_safe(*target)
+            reason = "check_failed"
             check_cancel()
             if instances.verified_identity(port) != owner:
                 raise lifecycle.OwnerChanged("空闲检查期间后台实例已变化，未退出")
@@ -187,7 +192,9 @@ def release_if_idle(seconds, cancel=None, *, expected_owner=None):
                     return result("detached")
             if isinstance(exc, (lifecycle.OwnerChanged, OSError)):
                 raise
-            return dict(result("busy"), ok=False, error=str(exc))
+            if isinstance(exc, lifecycle.ExitBlocked):
+                reason = exc.reason
+            return dict(result("busy"), ok=False, error=str(exc), reason=reason)
         if not claimed:
             raise CDPError("未确认发出退出请求，请检查专用客户端")
         return result("stopped")

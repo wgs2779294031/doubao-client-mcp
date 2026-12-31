@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from typing import NamedTuple, Optional
 
 from . import idle, instances, runtime, win_listener
 from .cdp_client import CDPError
@@ -17,6 +18,9 @@ from .cdp_client import CDPError
 DEFAULT_SECONDS = 1800
 # The port can be live well before a cold Windows client has an input box.
 COLD_READY_SECONDS = 120
+BLOCK_REASONS = frozenset({"pending_tasks", "draft", "dialog", "choices", "generating",
+                           "attachment", "page", "update", "lease", "check_failed"})
+_CHECK_ERRORS = (OSError, RuntimeError, ValueError, sqlite3.Error)
 _seconds = None
 
 
@@ -138,32 +142,44 @@ def arm(timeout, port):
         raise CDPError("专用实例空闲计时器未启动")
 
 
-def _report(port, owner, status, timeout):
+def _report(port, owner, status, timeout, reason=None, activity=None):
     # Fixed local metadata only. Do not log conversations, arguments or exception text.
     try:
         path = runtime.state_dir() / ("managed-%d-%d.tmp" % (port, os.getpid()))
         data = dict(at=time.time(), status=status, port=port, seconds=timeout,
-                    target=owner[0], worker=os.getpid())
+                    target=owner[0], created=owner[1], worker=os.getpid())
+        if isinstance(reason, str) and reason in BLOCK_REASONS:
+            data["reason"] = reason
+            if type(activity) in (float, int):
+                data["activity"] = activity
         path.write_text(json.dumps(data) + "\n", encoding="ascii")
         os.replace(path, path.with_name("managed-%d.json" % port))
     except (OSError, ValueError, RuntimeError):
         pass
 
 
+class _Tick(NamedTuple):
+    status: str
+    delay: float
+    timeout: Optional[int]
+    reason: Optional[str] = None
+    activity: Optional[float] = None
+
+
 def _tick(port, owner, exited):
     policy = _policy(port, owner)
     if not policy or win_listener.identity(port) != owner:
-        return "detached", 0, None
+        return _Tick("detached", 0, None)
     timeout, stamp, attempted = policy
     # These are scheduling hints only. The authoritative decision always
     # re-reads identity, activity, update state, leases and jobs under the lock.
     now = time.monotonic()
     if attempted:
-        return "attempted", min(30, timeout), timeout
+        return _Tick("attempted", min(30, timeout), timeout)
     if stamp is not None and 0 <= now - stamp < timeout:
         elapsed = now - stamp
         # Bound the wait before mixing an arbitrary-size CLI integer with a float.
-        return "tracking", (30 if timeout > elapsed + 30 else timeout - elapsed), timeout
+        return _Tick("tracking", (30 if timeout > elapsed + 30 else timeout - elapsed), timeout)
 
     def cancel():
         if exited(0):
@@ -171,8 +187,15 @@ def _tick(port, owner, exited):
         current = _policy(port, owner)
         return not current or current[0] != timeout
 
-    result = idle.release_if_idle(timeout, cancel, expected_owner=owner)
-    return result["status"], min(30, timeout), timeout
+    try:
+        result = idle.release_if_idle(timeout, cancel, expected_owner=owner)
+    except _CHECK_ERRORS:
+        # Keep the binding if it was available. The durable attempted bit still
+        # takes precedence over this diagnostic after an uncertain request.
+        return _Tick("protected", 30, timeout, "check_failed", stamp)
+    # Never attribute a past refusal to a new activity interval.
+    reason = result.get("reason")
+    return _Tick(result["status"], min(30, timeout), timeout, reason, stamp if reason else None)
 
 
 def _worker(port, owner):
@@ -184,16 +207,15 @@ def _worker(port, owner):
         previous = None
         while not exited(0):
             try:
-                status, delay, timeout = _tick(port, owner, exited)
-            except (OSError, RuntimeError, ValueError, sqlite3.Error):
-                # Defer on transient failures. The durable attempted bit prevents
-                # a second request after an uncertain exit.
-                status, delay, timeout = "protected", 30, None
-            if (status, timeout) != previous:
-                _report(port, owner, status, timeout)
-                previous = (status, timeout)
-            if status in {"stopped", "detached", "absent"}:
+                tick = _tick(port, owner, exited)
+            except _CHECK_ERRORS:
+                tick = _Tick("protected", 30, None, "check_failed")
+            state = (tick.status, tick.timeout, tick.reason, tick.activity)
+            if state != previous:
+                _report(port, owner, *state)
+                previous = state
+            if tick.status in {"stopped", "detached", "absent"}:
                 return
-            if exited(max(1, int(delay * 1000))):
+            if exited(max(1, int(tick.delay * 1000))):
                 break
         _report(port, owner, "exited", None)

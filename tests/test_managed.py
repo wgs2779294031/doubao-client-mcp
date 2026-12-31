@@ -99,11 +99,11 @@ class Timer(unittest.TestCase):
     def test_deadline_refresh_and_shorter_policy(self):
         m.arm(120, PORT)
         self.clock.return_value = 212.
-        self.assertEqual(self.tick(), ("tracking", 8., 120))
+        self.assertEqual(self.tick(), m._Tick("tracking", 8., 120))
         self.assertTrue(idle.record_activity(PORT))
         m.arm(12, PORT)
         self.clock.return_value = 223.
-        self.assertEqual(self.tick(), ("tracking", 1., 12))
+        self.assertEqual(self.tick(), m._Tick("tracking", 1., 12))
         self.check.assert_not_called()
         self.clock.return_value = 224.
         self.assertEqual(self.tick()[0], "stopped")
@@ -127,19 +127,19 @@ class Timer(unittest.TestCase):
 
     def test_large_timeout_still_checks_for_changes(self):
         m.arm(10**400, PORT)
-        self.assertEqual(self.tick(), ("tracking", 30, 10**400))
+        self.assertEqual(self.tick(), m._Tick("tracking", 30, 10**400))
         self.check.assert_not_called()
 
     def test_worker_survives_transient_errors_and_exits_after_owner(self):
         self.guard(m.win_listener, "watch_exit", return_value=nullcontext(self.exited))
         self.guard(m, "_singleton", return_value=nullcontext(True))
         err = sqlite3.OperationalError("sensitive diagnostic")
-        self.guard(m, "_tick", side_effect=[err, ("tracking", 6., 60)])
+        self.guard(m, "_tick", side_effect=[err, m._Tick("tracking", 6., 60)])
         self.exited.side_effect = [False,False,False,True]
         m._worker(PORT, OWNER)
         report = json.loads((self.root / "background" / ("managed-%d.json" % PORT)).read_bytes())
         self.assertEqual(report["status"], "exited")
-        self.assertEqual(set(report), {"at","status","port","seconds","target","worker"})
+        self.assertEqual(set(report), {"at","status","port","seconds","target","created","worker"})
         self.check.assert_not_called()
 
     def test_duplicate_worker_quits_without_a_check(self):
