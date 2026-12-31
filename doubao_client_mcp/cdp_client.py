@@ -1198,6 +1198,19 @@ class DoubaoCDP:
     # ---------- 模型选择 ----------
 
     _MODEL_CHIP = '[data-testid="chat_input_action_model"]'
+    # The composer can be editable before its model control has mounted. A
+    # missing or covered control returns no coordinates and dispatches no event.
+    _MODEL_POINT = r"""(() => {
+      for (const el of document.querySelectorAll(__CHIP__)) {
+        if (el.disabled || el.getAttribute('aria-disabled') === 'true' ||
+            el.getAttribute('aria-busy') === 'true' || !(el.innerText || '').trim()) continue;
+        const r = el.getBoundingClientRect(), style = getComputedStyle(el);
+        if (r.width <= 0 || r.height <= 0 || style.visibility !== 'visible' || style.opacity === '0') continue;
+        const x = Math.round(r.x + r.width / 2), y = Math.round(r.y + r.height / 2);
+        if (el.contains(document.elementFromPoint(x, y))) return JSON.stringify({x, y});
+      }
+      return '';
+    })()""".replace("__CHIP__", json.dumps(_MODEL_CHIP))
 
     def current_model(self) -> str:
         if not self.ws:
@@ -1227,8 +1240,13 @@ class DoubaoCDP:
     def _open_model_menu(self, timeout=6):
         if not self.ws:
             self.connect()
-        if not self._trusted_click(self._MODEL_CHIP):
-            raise CDPError("找不到模型菜单")
+        deadline = time.monotonic() + timeout
+        while not self._click_rect(self._MODEL_POINT):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise CDPError("找不到可操作的模型菜单，请等待控件加载或检查遮挡")
+            time.sleep(min(.2, left))
+        # A click was dispatched. Only read the resulting menu from here.
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             time.sleep(0.4)
