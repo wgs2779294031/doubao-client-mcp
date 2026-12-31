@@ -76,6 +76,14 @@ def _mode(port, background):
                 os.environ[key] = value
 
 
+class ExitBlocked(CDPError):
+    """A known preflight refusal. Only the fixed reason may enter timer reports."""
+
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
+
+
 def _idle(db, login):
     """No navigating, closing dialogs or interacting with account controls."""
     pages = db._local_json("/json", 3)
@@ -83,28 +91,39 @@ def _idle(db, login):
     active = [p.get("url", "") for p in pages if p.get("type") == "page"]
     if (sum(url.startswith(allowed[0]) for url in active) != 1
             or any(not (url + "/").startswith(allowed) for url in active)):
-        raise CDPError("专用实例打开了其他页面或无法识别窗口，未退出")
-    if db.blocking_dialog() or db.choices() or db.task_state().get("working"):
-        raise CDPError("专用客户端正忙或需要人工确认，未退出")
+        raise ExitBlocked("page", "专用实例打开了其他页面或无法识别窗口，未退出")
+    if db.blocking_dialog():
+        raise ExitBlocked("dialog", "专用客户端有待确认的弹窗，未退出")
+    if db.choices():
+        raise ExitBlocked("choices", "专用客户端有待选择的选项，未退出")
+    if db.task_state().get("working"):
+        raise ExitBlocked("generating", "专用客户端正在处理任务，未退出")
     if login and db.current_conversation().get("conversation_id"):
         raise CDPError("登录窗口已打开会话，请检查任务后再运行 --login")
     # An empty, logged-out instance can also need closing for the first login.
-    empty = db.ev(r"""((login) => {
+    check = db.ev(r"""((login) => {
       if (document.readyState !== 'complete' || !['doubao:', 'chrome:'].includes(location.protocol) ||
           location.host !== 'doubao-chat' || (login && location.pathname.replace(/\/$/, '') !== '/chat'))
-        return false;
+        return 'page';
       if ([...document.querySelectorAll('[data-testid*="break_button"]')].some(e => e.offsetWidth > 16))
-        return false;
+        return 'generating';
       const box = document.querySelector('[data-testid=chat_input_input]');
       const el = box?.querySelector('[contenteditable=true]') || box;
-      return !!el && !el.textContent.trim() && !(__ATTACHED__)
-        && !el.querySelector('.node-mention,img:not(.ProseMirror-separator),video,[data-attachment-id]')
-        && ![...document.querySelectorAll('input[type=file]')].some(e => e.files?.length)
-        && ![...document.querySelectorAll('[aria-modal=true],[role=dialog]')].some(e => e.offsetWidth)
+      if (!el) return 'page';
+      if (el.textContent.trim()) return 'draft';
+      if (__ATTACHED__) return 'attachment';
+      const item = el.querySelector('.node-mention,img:not(.ProseMirror-separator),video,[data-attachment-id]');
+      if (item) return item.matches('.node-mention') ? 'draft' : 'attachment';
+      if ([...document.querySelectorAll('input[type=file]')].some(e => e.files?.length))
+        return 'attachment';
+      if ([...document.querySelectorAll('[aria-modal=true],[role=dialog]')].some(e => e.offsetWidth))
+        return 'dialog';
+      return true;
     })(__LOGIN_WINDOW__)""".replace("__ATTACHED__", DoubaoCDP._ATTACHED_JS)
        .replace("__LOGIN_WINDOW__", "true" if login else "false"), read_only=True)
-    if empty is not True:
-        raise CDPError("有草稿、附件、弹窗或页面未就绪，未退出")
+    if check is not True:
+        reason = check if check in ("page", "generating", "draft", "attachment", "dialog") else "check_failed"
+        raise ExitBlocked(reason, "有草稿、附件、弹窗或页面未就绪，未退出")
 
 
 class OwnerChanged(CDPError):
@@ -116,7 +135,7 @@ def _close(port, identity, login=False, *, before_request=None):
     if login == background or not identity or port == 9222:
         raise CDPError("仅允许管理已核验的后台客户端或它的专用登录窗口")
     if jobs.has_unfinished():
-        raise CDPError("有未收取或待确认的任务，请先用 doubao_tasks 和 doubao_wait 核对")
+        raise ExitBlocked("pending_tasks", "有未收取或待确认的任务，请先用 doubao_tasks 和 doubao_wait 核对")
 
     def shutdown():
         if instances.verified_identity(port) != identity:

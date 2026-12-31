@@ -26,7 +26,7 @@ import argparse
 from contextlib import contextmanager
 
 from .validation import validate
-from . import diagnostics
+from . import background_status, diagnostics
 from concurrent.futures import ThreadPoolExecutor
 
 # stdio 必须固定 UTF-8：Windows 上按区域设置可能退化成 GBK，
@@ -524,6 +524,13 @@ _register("doubao_collect", "按提交顺序收取一批任务。已完成的直
 _register("doubao_doctor", "生成可分享的环境自检，省略会话、路径、账号及页面文字。"
           "可写入指定的本地 JSON 文件，拒绝覆盖。", {
     "destination": {"type": "string", "description": "可选，已有目录下的绝对 .json 路径"}
+})
+_register("doubao_background_status", "只读检查 Windows 专用后台的登录、计时、受阻原因和本地任务。"
+          "不会唤醒、续时、退出或收取任务。剩余秒数表示距空闲检查的时间。", {
+    "probe": {"type": "boolean", "default": True,
+              "description": "检查已验证的页面，或在没有监听时核对专用配置的残留进程。关闭后略过这两步"},
+    "limit": {"type": "integer", "minimum": 0, "maximum": 100, "default": 10,
+              "description": "任务和队列分别显示的明细上限，0 仅看计数"}
 })
 _SCHEMAS["doubao_launch"]["port"].update(minimum=1, maximum=65535)
 _SCHEMAS["doubao_ask"]["question"]["minLength"] = 1
@@ -1223,6 +1230,7 @@ def _hint() -> str:
 
 
 DISPATCH = {
+    "doubao_background_status": lambda a, c=None: background_status.report(tool_doubao_status, **a),
     "doubao_route": _route,
     "doubao_queue": lambda a, c=None: queueing.run(a, c, sys.modules[__name__]),
     "doubao_resume": lambda a, c=None: queueing.resume(a, c, sys.modules[__name__]),
@@ -1282,7 +1290,7 @@ _FLOWS = {"doubao_panel": "panel", "doubao_research": "research",
 for _tool, _flow in _FLOWS.items():
     DISPATCH[_tool] = lambda a, c=None, kind=_flow: workflows.run(kind, a, c, sys.modules[__name__])
 CDP_TOOLS = set(DISPATCH) - set(_FLOWS) - {"doubao_tasks", "doubao_batch", "doubao_collect", "doubao_compare",
-                             "doubao_usage", "doubao_queue", "doubao_resume"}
+                             "doubao_usage", "doubao_queue", "doubao_resume", "doubao_background_status"}
 _INFLIGHT = set()
 # ─────────────────────────── MCP stdio 协议 ───────────────────────────
 
@@ -1562,7 +1570,7 @@ def _cached_call(params):
     name = params.get("name")
     args = params.get("arguments", {})
     return isinstance(args, dict) and (
-        name in ("doubao_tasks", "doubao_usage")
+        name in ("doubao_tasks", "doubao_usage", "doubao_background_status")
         or (name == "doubao_task" and args.get("action", "get") == "get")
         or (name == "doubao_queue" and args.get("action") in ("list", "get"))
         or (name == "doubao_collect" and args.get("refresh") is False))

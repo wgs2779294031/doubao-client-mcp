@@ -16,6 +16,10 @@ description: 通过本机豆包桌面客户端执行用户指定的对话、工�
 5. 主窗口模式可能切换会话或打开菜单。发现草稿、选项、弹窗、桌面归属或会话变化时保留现场，不代用户确认。独立桌面不能限制豆包工作任务启动其他软件。避免打扰时优先普通对话，适用时选云电脑。
 6. 已配置 `--managed-background` 时，需访问窗口的工具可按需唤起同一专用实例。托管冷启动在端口接通后默认最多等 120 秒，队列受剩余时间约束，单次命令结束后也会按最近一次窗口操作计时，默认 1800 秒。托管模式的 `doubao_doctor` 和 `doubao_status` 不唤醒客户端或重置计时。未收取、待确认、升级或忙碌时保留现场。
 
+## 只查后台
+
+检查是否在运行、空闲倒计时或待收取任务时，使用 `doubao_background_status`。不先启动客户端，不刷新倒计时。`probe: false` 跳过页面和残留进程探测。`limit: 0` 隐去明细。`timer.remaining_seconds` 到零只表示可以开始检查，`blockers` 是当前观察，`timer.last_blocker` 是上次退出检查记录。`tasks.known` 为假、归属不明或出现 `attempted` 时先核对，勿重复发送或强行关闭。`residual_helpers` 可稍后复查。
+
 ## 发送与恢复
 
 普通问答使用 `doubao_ask`，显式给出 `mode: "chat"`。工作任务用 `mode: "work"`，这是默认值。新建时按需给出 `env`、`permission`、`project`。已有会话通过返回的 `conversation_id` 续问。

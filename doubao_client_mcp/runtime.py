@@ -11,21 +11,23 @@ from .cdp_client import CancelledError
 from .config import background_desktop, port_number, requires_verification
 
 
-def config_root():
+def config_root(*, create=True):
     custom = os.getenv("DOUBAO_MCP_STATE_DIR")
     base = Path(os.getenv("LOCALAPPDATA") or Path.home() / ".local" / "state")
     path = Path(custom).expanduser().resolve() if custom else base / "doubao-client-mcp"
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if create:
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
     return path
 
 
-def state_dir():
+def state_dir(*, create=True):
     # Do not reuse foreground jobs, ids, or cached files in an isolated mode.
-    root = config_root()
+    root = config_root(create=create)
     if not requires_verification():
         return root
     path = root / ("background" if background_desktop() else "isolated")
-    path.mkdir(exist_ok=True, mode=0o700)
+    if create:
+        path.mkdir(exist_ok=True, mode=0o700)
     return path
 
 

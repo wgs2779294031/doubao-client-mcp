@@ -81,7 +81,7 @@ def _target(port, isolated, executable):
         raise CDPError("未找到豆包客户端可执行文件")
     profile = None
     if isolated:
-        profile = config_root().resolve() / "profiles" / str(port)
+        profile = config_root(create=False).resolve() / "profiles" / str(port)
         if profile.resolve() != profile:
             raise CDPError("独立配置目录被重定向，未启动")
     return exe.resolve(), profile
@@ -316,6 +316,7 @@ def launch(port=None, isolated=None, executable=None, cancel=None):
                 checkpoint()
                 args = [str(exe), f"--remote-debugging-port={port}"]
                 if profile is not None:
+                    config_root()
                     profile.mkdir(parents=True, exist_ok=True)
                     args.append(f"--user-data-dir={profile}")
                     if background or exe.name.casefold() == "doubao.exe":
