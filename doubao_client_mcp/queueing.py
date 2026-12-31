@@ -15,9 +15,9 @@ class _Expired(Exception):
 class Runner:
     """The server adapter supplies the same locked handlers used for individual tools."""
 
-    def __init__(self, api, timeout, cancel):
+    def __init__(self, api, timeout, cancel, deadline=None):
         self.api, self.cancel = api, cancel
-        self.deadline = time.monotonic() + timeout
+        self.deadline = time.monotonic() + timeout if deadline is None else deadline
 
     def budget(self):
         if self.cancel and self.cancel():
@@ -108,7 +108,8 @@ def resume(args, cancel, api):
     return runner.drive(lambda: jobs.get(args["task_id"]))
 
 
-def run(args, cancel, api, contract=None, parent_id=None, replay_only=False):
+def run(args, cancel, api, contract=None, parent_id=None, replay_only=False, *, deadline=None,
+        verify_models=None, allow_fast_fallback=False):
     action = args.get("action", "run")
     if action == "list":
         return queue_store.listing(args.get("limit", 30))
@@ -130,7 +131,7 @@ def run(args, cancel, api, contract=None, parent_id=None, replay_only=False):
     if q.tasks is not None:
         # Validate restored plans too. Never dispatch an old or malformed plan piecemeal.
         api._validate_args("doubao_queue", dict(tasks=q.tasks))
-    runner = Runner(api, args.get("timeout", 300), cancel)
+    runner = Runner(api, args.get("timeout", 300), cancel, deadline)
     results = []
     state = "staged"
     more = action == "run" and not replay_only
@@ -141,6 +142,12 @@ def run(args, cancel, api, contract=None, parent_id=None, replay_only=False):
 
         def send():
             params = dict(q.tasks[i], request_id=q.key(i), background=True)
+            # Private dispatch options, derived only from validated smart plans.
+            # Terminal queue replays must not visit the desktop to check a menu.
+            if i == 0 and verify_models:
+                params["verify_models"] = verify_models
+            if allow_fast_fallback:
+                params["allow_fast_fallback"] = True
             return api.DISPATCH["doubao_ask"](params, cancel)
 
         if cancel and cancel():

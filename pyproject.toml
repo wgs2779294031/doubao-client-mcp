@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "doubao-client-mcp"
-version = "2.2.2"
+version = "2.3.0"
 description = "Unofficial Windows MCP server for Doubao with background desktop isolation, resumable jobs and media export"
 readme = "README.md"
 requires-python = ">=3.8"

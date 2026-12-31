@@ -1201,6 +1201,8 @@ class DoubaoCDP:
     # The composer can be editable before its model control has mounted. A
     # missing or covered control returns no coordinates and dispatches no event.
     _MODEL_POINT = r"""(() => {
+      if ([...document.querySelectorAll('[role="dialog"],[role="alertdialog"],[aria-modal="true"],[role="menu"]')]
+          .some(e => e.offsetWidth && e.offsetHeight)) return '';
       for (const el of document.querySelectorAll(__CHIP__)) {
         if (el.disabled || el.getAttribute('aria-disabled') === 'true' ||
             el.getAttribute('aria-busy') === 'true' || !(el.innerText || '').trim()) continue;
@@ -1210,6 +1212,27 @@ class DoubaoCDP:
         if (el.contains(document.elementFromPoint(x, y))) return JSON.stringify({x, y});
       }
       return '';
+    })()""".replace("__CHIP__", json.dumps(_MODEL_CHIP))
+
+    # A modal model menu can make the entire composer pointer-inert. The only
+    # safe outside click is on bare HTML under its own, verified trigger.
+    _MODEL_OVERLAY = r"""(() => {
+      const visible = e => {
+        const r = e.getBoundingClientRect(), s = getComputedStyle(e);
+        return r.width > 0 && r.height > 0 && s.visibility === 'visible' && s.opacity !== '0';
+      };
+      if (document.body?.style.pointerEvents !== 'none' ||
+          [...document.querySelectorAll('[role="dialog"],[role="alertdialog"],[aria-modal="true"]')].some(visible))
+        return '';
+      const chips = [...document.querySelectorAll(__CHIP__)].filter(visible);
+      const menus = [...document.querySelectorAll('[role="menu"]')].filter(visible);
+      if (chips.length !== 1 || menus.length !== 1) return '';
+      const trigger = chips[0].closest('[aria-expanded="true"][aria-controls]');
+      if (!trigger?.id || document.getElementById(trigger.getAttribute('aria-controls')) !== menus[0] ||
+          menus[0].getAttribute('aria-labelledby') !== trigger.id) return '';
+      const r = chips[0].getBoundingClientRect();
+      const x = Math.round(r.x + r.width / 2), y = Math.round(r.y + r.height / 2);
+      return document.elementFromPoint(x, y) === document.documentElement ? JSON.stringify({x,y}) : '';
     })()""".replace("__CHIP__", json.dumps(_MODEL_CHIP))
 
     def current_model(self) -> str:
@@ -1225,34 +1248,51 @@ class DoubaoCDP:
         # Keep the stand-alone model named 自动 intact, including in _SEND_JS.
         return re.sub(r"\s+(最高|极高|高|中|低|自动)$", "", chip.strip())
 
+    # A mode switch can reuse a real model's first line (e.g. 专家). Keep a
+    # null marker for diagnostics; it cannot match a name at click time.
     _MODEL_ROWS = r"""[...document.querySelectorAll('[role="menuitem"]')]
       .filter(e => e.getClientRects().length && !e.disabled &&
                    e.getAttribute('aria-disabled') !== 'true')
-      .map(e => ({el:e, name:(e.innerText || '').trim().split('\n')[0].trim()}))
-      .filter(i => i.name && !/^(推理强度|思考强度|最高$|极高$|高$|中$|低$)/.test(i.name))"""
+      .map(el => {
+        const text = (el.innerText || '').trim();
+        const redirect = /(?:(?:升级|切换|跳转)(?:到|至|为|成)?|转[到至入向]|进入|前往)工作模式/;
+        return {el, name:redirect.test(text.replace(/\s+/g, '')) ? null : text.split('\n')[0].trim()};
+      })
+      .filter(i => i.name === null || (i.name && !/^(推理强度|思考强度|最高$|极高$|高$|中$|低$)/.test(i.name)))"""
+
+    def _dismiss_model_overlay(self):
+        """Only click outside a verified, already-open model menu."""
+        return self._click_rect(self._MODEL_OVERLAY)
 
     def _close_model_menu(self):
         for event in ("keyDown", "keyUp"):
             self._call("Input.dispatchKeyEvent", {
                 "type": event, "windowsVirtualKeyCode": 27,
                 "key": "Escape", "code": "Escape"}, timeout=6)
+        self._dismiss_model_overlay()
 
     def _open_model_menu(self, timeout=6):
         if not self.ws:
             self.connect()
         deadline = time.monotonic() + timeout
         while not self._click_rect(self._MODEL_POINT):
+            if self.ev(self._MODEL_OVERLAY, timeout=5000, read_only=True):
+                break  # The model menu is already open. Do not toggle it.
             left = deadline - time.monotonic()
             if left <= 0:
                 raise CDPError("找不到可操作的模型菜单，请等待控件加载或检查遮挡")
             time.sleep(min(.2, left))
-        # A click was dispatched. Only read the resulting menu from here.
+        # Never toggle the menu again while waiting for its rows.
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             time.sleep(0.4)
             items = self.ev(self._MODEL_ROWS + ".map(i => i.name)", timeout=5000, read_only=True)
             if isinstance(items, list) and items:
-                return items
+                names = [name for name in items if name is not None]
+                if names:
+                    return names
+                self._close_model_menu()
+                raise CDPError("模型菜单只有切换到工作模式的入口，未点击")
         self._close_model_menu()
         raise CDPError("没有读到模型菜单选项")
 
@@ -1297,6 +1337,10 @@ class DoubaoCDP:
         time.sleep(0.8)
         after = self._model_name(self.current_model())
         if after != want:
+            if self.ev("""[...document.querySelectorAll('[role=dialog][data-testid=settings_modal] iframe[title=订阅]')]
+                       .some(f => f.getClientRects().length && new URL(f.src, location.href).pathname === '/member/subscription') ? 'subscription' : ''""",
+                       timeout=3000, read_only=True) == "subscription":
+                raise CDPError("选择模型时出现订阅提示，未发送。请核对账号权限和实际可选模型")
             raise CDPError(f"选模型没生效：期望「{want}」，chip 仍显示「{after}」")
         return {"model": after, "changed": True, "before": before}
 
@@ -1312,7 +1356,55 @@ class DoubaoCDP:
     _ENV_ALIASES = {
         "local": "本地电脑", "本地": "本地电脑", "本地电脑": "本地电脑",
         "cloud": "云电脑", "云": "云电脑", "云电脑": "云电脑",
+        "本地运行": "本地电脑", "云端运行": "云电脑",
     }
+
+    # Older clients use a dedicated environment chip. Newer releases put a
+    # labelled button in the composer toolbar. Use the exact same visible
+    # control for selection, readback, and the last check at the send button.
+    _ENV_CONTROL = r"""(() => {
+      const norm = e => (e.innerText || '').replace(/\s+/g,' ').trim();
+      const visible = e => e.getClientRects().length && getComputedStyle(e).visibility === 'visible';
+      const aliases = {'本地运行':'本地电脑', '云端运行':'云电脑', '本地电脑':'本地电脑', '云电脑':'云电脑'};
+      const old = [...document.querySelectorAll(__LEGACY__)].filter(visible);
+      const toolbar = '[data-testid=chat_input] [data-testid=config-action-toolbar] button[aria-haspopup=menu]';
+      const modern = [...document.querySelectorAll(toolbar)].filter(
+        b => visible(b) && Object.prototype.hasOwnProperty.call(aliases, norm(b)));
+      const controls = [...new Set([...old, ...modern])];
+      if (controls.length !== 1) return {};
+      const chip = controls[0], label = norm(chip);
+      const env = Object.prototype.hasOwnProperty.call(aliases, label) ? aliases[label] : label;
+      return {chip, env, legacy:old.includes(chip)};
+    })()""".replace("__LEGACY__", json.dumps(_ENV_CHIP))
+
+    _ENV_POINT = r"""((want) => {
+      const {chip, env, legacy} = __CONTROL__;
+      if (!chip || !env || chip.disabled || chip.getAttribute('aria-disabled') === 'true') return '';
+      let e = chip;
+      const trigger = chip.closest('[aria-controls]') || chip;
+      if (!want) {
+        if (trigger.getAttribute('aria-expanded') === 'true') return '';
+      } else {
+        const id = trigger.getAttribute('aria-controls');
+        const menu = id ? document.getElementById(id) : null;
+        if ((!legacy || id) && (!menu || menu.getAttribute('role') !== 'menu' ||
+            trigger.getAttribute('aria-expanded') === 'false')) return '';
+        const labels = want === '云电脑' ? ['云电脑','云端运行','在云端运行'] :
+                       want === '本地电脑' ? ['本地电脑','本地运行','在本地电脑运行'] : [want];
+        const rows = [...(menu || document).querySelectorAll('[role=menuitem]')].filter(item => {
+          if (!item.getClientRects().length || item.getAttribute('aria-disabled') === 'true' ||
+              item.disabled || (menu && item.closest('[role=menu]') !== menu)) return false;
+          const text = (item.innerText || '').trim();
+          const first = text.split('\n')[0].trim();
+          return labels.some(name => first === name ||
+            (legacy && text.replace(/\s+/g,' ').trim() === '工作任务 ' + name));
+        });
+        if (rows.length !== 1) return '';
+        e = rows[0];
+      }
+      const r = e.getBoundingClientRect(), x = Math.round(r.x+r.width/2), y = Math.round(r.y+r.height/2);
+      return r.width && r.height && e.contains(document.elementFromPoint(x,y)) ? JSON.stringify({x,y}) : '';
+    })(__WANT__)""".replace("__CONTROL__", _ENV_CONTROL)
 
     def _menus(self, role: str = "menuitem") -> list:
         raw = self.ev(
@@ -1359,9 +1451,7 @@ class DoubaoCDP:
     def current_env(self) -> str:
         if not self.ws:
             self.connect()
-        return (self.ev(f"(() => {{const e = document.querySelector('{self._ENV_CHIP}');"
-                        "return e ? (e.innerText || '').replace(/\\s+/g, ' ').trim() : '';})()",
-                        timeout=6000) or "")
+        return self.ev(self._ENV_CONTROL + ".env || ''", timeout=6000, read_only=True) or ""
 
     def _perm_chip_js(self, action: str = "rect") -> str:
         labels = json.dumps(list(self._PERM_LABELS))
@@ -1441,18 +1531,30 @@ class DoubaoCDP:
             raise CDPError("执行环境不能为空（local / cloud / 设备名）")
         if not self.ws:
             self.connect()
-        before = self.current_env()
-        if before == want:
-            return {"env": before, "changed": False}
-
-        self._trusted_click(self._ENV_CHIP)
+        # The mode toggle can finish animating before the work toolbar is
+        # mounted. Never click again after dispatching the menu opener.
+        point = self._ENV_POINT.replace("__WANT__", "null")
+        ready_by = time.monotonic() + min(15, timeout)
+        dismissed = False
+        while True:
+            before = self.current_env()
+            if before == want:
+                self._dismiss_model_overlay()
+                return {"env": before, "changed": False}
+            if before and self._click_rect(point):
+                break
+            if not dismissed:
+                dismissed = self._dismiss_model_overlay()
+            left = ready_by - time.monotonic()
+            if left <= 0:
+                raise CDPError("没有找到可操作的执行环境控件，请核对工作模式及遮挡")
+            time.sleep(min(.3, left))
         deadline = time.monotonic() + 15
-        hit = ""
+        hit = False
+        target = self._ENV_POINT.replace("__WANT__", json.dumps(want))
         while time.monotonic() < deadline and not hit:
             time.sleep(0.5)
-            # 这项的菜单是「对话 / 工作任务 本地电脑 / 云电脑 / 设备名」，
-            # 所以用包含匹配，不能整串相等
-            hit = self._click_item(want, "menuitem", contains=True)
+            hit = self._click_rect(target)
         if not hit:
             for t in ("keyDown", "keyUp"):
                 self._call("Input.dispatchKeyEvent", {
@@ -2513,7 +2615,7 @@ class DoubaoCDP:
       const chip = tid => (document.querySelector('[data-testid="' + tid + '"]')?.innerText || '')
                            .replace(/\s+/g, ' ').trim();
       if ((model && chip('chat_input_action_model').replace(/\s+(最高|极高|高|中|低|自动)$/, '') !== model) ||
-          (env && chip('chat_input_action_mode') !== env)) return 'settings_changed';
+          (env && (__ENV_CONTROL__).env !== env)) return 'settings_changed';
       if (files.length) {
         const names = __ATTACHMENT_NAMES__;
         const cards = document.querySelectorAll(
@@ -2532,7 +2634,7 @@ class DoubaoCDP:
         return 'disabled';
       button.click();
       return 'clicked';
-    })(__ARGS__)""".replace("__LOGIN__", _LOGIN_JS).replace(
+    })(__ARGS__)""".replace("__ENV_CONTROL__", _ENV_CONTROL).replace("__LOGIN__", _LOGIN_JS).replace(
         "__ATTACHMENT_NAMES__", _ATTACHMENT_NAMES_JS).replace("__ATTACHED__", _ATTACHED_JS)
 
     def _attached_names(self):
@@ -2564,7 +2666,8 @@ class DoubaoCDP:
             model: str = None, files=None,
             env: str = None, permission: str = None, project: str = None,
             on_progress=None, workbench="", skill="", reasoning="", web_search=None,
-            strategy="", preferred=None, exact_model=False) -> str:
+            strategy="", preferred=None, exact_model=False,
+            verify_models=None, allow_fast_fallback=False) -> str:
         """
         发一条消息并等待回复
 
@@ -2643,9 +2746,10 @@ class DoubaoCDP:
             self.last_permission = self.set_permission(permission)
 
         if strategy or preferred is not None:
-            from .routing import choose
+            from .routing import for_send
             self._checked_conversation(cid)
-            decision = choose(self.list_models(), strategy or "auto", question, preferred)
+            decision = for_send(self.list_models(), strategy or "auto", question, preferred,
+                                verify_models, allow_fast_fallback and mode == "chat")
             if not decision["ok"]:
                 raise CDPError(decision["error"])
             model = decision["model"]

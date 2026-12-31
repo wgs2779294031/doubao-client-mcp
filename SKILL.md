@@ -20,6 +20,16 @@ description: 通过本机豆包桌面客户端执行用户指定的对话、工�
 
 检查是否在运行、空闲倒计时或待收取任务时，使用 `doubao_background_status`。不先启动客户端，不刷新倒计时。`probe: false` 跳过页面和残留进程探测。`limit: 0` 隐去明细。`timer.remaining_seconds` 到零只表示可以开始检查，`blockers` 是当前观察，`timer.last_blocker` 是上次退出检查记录。`tasks.known` 为假、归属不明或出现 `attempted` 时先核对，勿重复发送或强行关闭。`residual_helpers` 可稍后复查。
 
+## 按任务调度
+
+使用 `doubao_smart` 时先看默认 `preview` 的 `plan`。它只分析文字和参数，不触碰窗口或读取附件。分类可能有误，核对 `intent`、`tool`、`estimated_calls`、`upload_count`、`issues` 和用户许可。必要时指定任务类型和模型全名。用 `action: "run"` 和稳定的 `request_id` 执行。
+
+核对 `mode`、`env` 和当前菜单。某些客户端的“专家”实际会切换到工作模式，工具会滤掉这种入口。智能评审缺少可用模型时不要默认切换环境。已获准执行工作任务时可显式选择 `mode: "work"`、对应环境和实时模型名单。汇总在普通对话进行。若自动路由返回 `warning`，报告实际模型和限制，不要把推荐策略当成已执行的模型。
+
+- `max_calls` 默认 1，汇总也占一次提问。多路调研或评审默认两次独立回答再汇总。按实际授权决定是否传 `synthesize: false`。不因预算不足自动加额。
+- 仅在任务授权范围内通过 `allow` 开启 `web`、`cloud`、`image`、`video`。显式 `intent` 也能直接选择该操作。`files` 会上传。`network: "prompt"` 只在问题中要求联网，必须核对实际来源。
+- 结果见 `results` 和可选 `synthesis`。超时保留原参数与请求号续跑，遇送达不明先核实。旧工具的模式、参数和回执仍然可用。
+
 ## 发送与恢复
 
 普通问答使用 `doubao_ask`，显式给出 `mode: "chat"`。工作任务用 `mode: "work"`，这是默认值。新建时按需给出 `env`、`permission`、`project`。已有会话通过返回的 `conversation_id` 续问。

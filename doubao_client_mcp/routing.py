@@ -70,3 +70,20 @@ def choose(models, strategy="auto", question="", preferred=None):
                 reason = f"{target} 策略按菜单标签「{label}」推荐，未验证模型能力"
                 return dict(result, ok=True, model=name, reason=reason)
     return fail("没有可唯一匹配的合适标签，请用 preferred 指定实时菜单全名")
+
+
+def for_send(models, strategy, question, preferred, verify_models=None, allow_fast_fallback=False):
+    """Check the whole review panel on the first live menu before spending a call."""
+    for name in verify_models or ():
+        if not choose(models, preferred=[name])["ok"]:
+            msg = ("当前模式下无法唯一匹配模型「%s」，尚未提问。"
+                   "请核对实时菜单完整名称。跳转工作模式的入口不能作为对话模型。" % name)
+            return dict(ok=False, error=msg, reason=msg, model=None)
+    result = choose(models, strategy, question, preferred)
+    if (not result["ok"] and allow_fast_fallback and preferred is None
+            and strategy in ("reasoning", "code", "research") and models == ["快速"]):
+        # Only implicit smart routing can adapt to a chat menu with a single
+        # usable model. Never opt the user into the separate work environment.
+        result = dict(choose(models, "fast"), strategy=strategy, fallback=True,
+                      reason="当前普通对话只有「快速」可用，已使用快速回答。未切换至工作模式。")
+    return result
