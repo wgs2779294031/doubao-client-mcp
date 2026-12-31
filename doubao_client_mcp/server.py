@@ -26,7 +26,7 @@ import argparse
 from contextlib import contextmanager
 
 from .validation import validate
-from . import background_status, diagnostics
+from . import background_status, diagnostics, smart
 from concurrent.futures import ThreadPoolExecutor
 
 # stdio 必须固定 UTF-8：Windows 上按区域设置可能退化成 GBK，
@@ -563,6 +563,7 @@ _register("doubao_queue", "按 request_id 登记、逐项派发和收取。run �
 _register("doubao_resume", "按任务号自动续收。只对已确认的任务恢复读取，专用后台未启动时按需拉起。"
           "不会重发原问题或替人选择。", {"task_id": _TID, "timeout": _BUDGET}, ["task_id"])
 workflows.register(_register)
+smart.register(_register)
 INPUT_SCHEMAS = {item["name"]: item["inputSchema"] for item in TOOLS}
 for _schema in INPUT_SCHEMAS.values():
     _schema["additionalProperties"] = False
@@ -1230,6 +1231,7 @@ def _hint() -> str:
 
 
 DISPATCH = {
+    "doubao_smart": lambda a, c=None: smart.run(a, c, sys.modules[__name__]),
     "doubao_background_status": lambda a, c=None: background_status.report(tool_doubao_status, **a),
     "doubao_route": _route,
     "doubao_queue": lambda a, c=None: queueing.run(a, c, sys.modules[__name__]),
@@ -1241,7 +1243,7 @@ DISPATCH = {
         a.get("model", ""), a.get("files") or [],
         a.get("env", ""), a.get("permission", ""), a.get("project", ""),
         bool(a.get("restore", False)), a.get("background", False), a.get("request_id", ""),
-        **{k: a[k] for k in (*_ABILITY, *_ROUTE) if k in a}),
+        **{k: a[k] for k in (*_ABILITY, *_ROUTE, "verify_models", "allow_fast_fallback") if k in a}),
     "doubao_ask_file": lambda a, c=None: tool_doubao_ask_file(
         a.get("question", ""), a.get("path", ""), int(a.get("timeout", 600)),
         a.get("conversation_id", ""), c, a.get("background", False), a.get("request_id", "")),
@@ -1290,7 +1292,8 @@ _FLOWS = {"doubao_panel": "panel", "doubao_research": "research",
 for _tool, _flow in _FLOWS.items():
     DISPATCH[_tool] = lambda a, c=None, kind=_flow: workflows.run(kind, a, c, sys.modules[__name__])
 CDP_TOOLS = set(DISPATCH) - set(_FLOWS) - {"doubao_tasks", "doubao_batch", "doubao_collect", "doubao_compare",
-                             "doubao_usage", "doubao_queue", "doubao_resume", "doubao_background_status"}
+                             "doubao_usage", "doubao_queue", "doubao_resume", "doubao_background_status",
+                             "doubao_smart"}
 _INFLIGHT = set()
 # ─────────────────────────── MCP stdio 协议 ───────────────────────────
 
@@ -1476,7 +1479,8 @@ def _managed_call(port, name, args, cancel, fn, bind):
 
 def _invoke(name, args, cancel=None):
     fn = DISPATCH[name]
-    if _cached_call({"name": name, "arguments": args}):
+    if name == "doubao_smart" or _cached_call({"name": name, "arguments": args}):
+        # smart.run takes its own lease only after plan and budget checks.
         return fn(args, cancel)
     if name not in CDP_TOOLS:
         if name == "doubao_queue" and args.get("action") in ("stage", "forget"):
@@ -1506,7 +1510,7 @@ def _handle_tool_call(mid, params):
         _clear_cancelled(mid)
         _set_progress(None)
     # Once the reply is written a client can reuse the ID, even during slow I/O.
-    if record:
+    if record and not _preview(record[0], params.get("arguments", {})):
         usage.record(*record)
 
 
@@ -1566,11 +1570,16 @@ def _modern_result(**items):
     return dict(resultType="complete", _meta={MCP_PREFIX + "serverInfo": INFO}, **items)
 
 
+def _preview(name, args):
+    return name == "doubao_smart" and (not isinstance(args, dict) or args.get("action") != "run")
+
+
 def _cached_call(params):
     name = params.get("name")
     args = params.get("arguments", {})
     return isinstance(args, dict) and (
         name in ("doubao_tasks", "doubao_usage", "doubao_background_status")
+        or _preview(name, args)
         or (name == "doubao_task" and args.get("action", "get") == "get")
         or (name == "doubao_queue" and args.get("action") in ("list", "get"))
         or (name == "doubao_collect" and args.get("refresh") is False))
@@ -1771,6 +1780,7 @@ def _run_cli(options):
     name = options.call
     started = time.monotonic()
     model = ""
+    args = {}
     try:
         if name not in DISPATCH:
             raise _InputError("未知工具，请用 --list-tools 查看工具名称")
@@ -1782,7 +1792,7 @@ def _run_cli(options):
     except Exception as exc:
         out = {"ok": False, "status": "error", "error": _error_text(exc)}
     print(json.dumps(out, ensure_ascii=False, indent=2), flush=True)
-    if name in DISPATCH:
+    if name in DISPATCH and not _preview(name, args):
         usage.record(name, out.get("status", "done") if out.get("ok", True) else "failed",
                      time.monotonic() - started, model)
     if not out.get("ok", True):

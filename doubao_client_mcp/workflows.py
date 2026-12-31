@@ -108,9 +108,11 @@ def _cloud(args, api):
     return [task]
 
 
-def run(kind, args, cancel, api):
+def run(kind, args, cancel, api, *, smart_key=None, deadline=None):
     from . import collection
-    deadline = time.monotonic() + args.get("timeout", 600)
+    shared_deadline = deadline
+    if deadline is None:
+        deadline = time.monotonic() + args.get("timeout", 600)
 
     def budget():
         if cancel and cancel():
@@ -124,8 +126,14 @@ def run(kind, args, cancel, api):
         params = dict(request_id=key, tasks=tasks, timeout=remaining,
                       continue_on_error=args.get("continue_on_error", False))
         api._validate_args("doubao_queue", params)
+        verify = None
+        if smart_key and not parent_id and kind in ("panel", "research") and args.get("models"):
+            verify = list(args["models"])
+            if args.get("synthesis_model") and args.get("mode", "chat") == "chat":
+                verify.append(args["synthesis_model"])
         return queueing.run(params, cancel, api, contract=contract, parent_id=parent_id,
-                            replay_only="retry_download" in args or "follow_ups" in args)
+                            replay_only="retry_download" in args or "follow_ups" in args,
+                            deadline=shared_deadline, verify_models=verify)
 
     review = kind in ("panel", "research")
     if review:
@@ -142,9 +150,11 @@ def run(kind, args, cancel, api):
         tasks = _cloud(args, api)
     # A persistent queue records only the digest and receipts. Repeating the
     # same workflow can continue either stage without storing a second transcript.
-    key = "workflow/" + kind + "/" + args["request_id"]
+    key = smart_key or ("workflow/" + kind + "/" + args["request_id"])
     contract = (dict(synthesize=args.get("synthesize", True), synthesis_model=args.get("synthesis_model"))
                 if review else dict(dest=args.get("dest")))
+    if smart_key:
+        contract["intent"] = kind
     result = execute(key, tasks, contract)
     if result is None:
         return dict(ok=True, status="pending", workflow=kind, request_id=args["request_id"],

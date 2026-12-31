@@ -130,6 +130,52 @@ python -m doubao_client_mcp --call doubao_wait --args-file .\wait.json
 
 `--args` 接收 JSON 对象，`--args -` 从标准输入读取 UTF-8 JSON。执行 `--list-tools` 查看完整参数和取值。省略命令行选项时启动 MCP stdio 服务。
 
+## 智能调度
+
+`doubao_smart` 在本地根据问题和显式参数推荐执行方式。默认 `action` 为 `preview`。预览不访问客户端、不读取附件、不写回执或用量。下面的例子只显示计划。
+
+```powershell
+doubao-client-mcp --managed-background --call doubao_smart --args '{"question":"请两个模型分别评估这个方案"}'
+```
+
+在 `plan` 中查看 `intent`、`tool`、`strategy`、`estimated_calls`、`reason` 和 `issues`。`runnable` 只说明参数和预算是否满足条件。实际模型、开关、技能和登录状态要在执行时确认。分类使用本地中英文规则，可能误判。如果要求没有被识别，请明确给出 `intent`，复杂任务可以分步执行。
+
+| 要做的事 | `intent` | 执行方式 |
+| --- | --- | --- |
+| 翻译、简答、推理或写代码 | `chat`、`reasoning`、`code` | 普通对话，按当前菜单标签选择模型。`model` 使用完整名称，不能和 `strategy` 同传 |
+| 分析附件 | `files` | 用 `files` 明确列出已获授权的文件绝对路径。执行时会上传文件，工具不会从问题中提取路径 |
+| 查找公开资料 | `web` | 一次联网问答。默认要求可核验的联网开关，`network: "prompt"` 只在提问中请求联网 |
+| 分头检索并比较来源 | `research` | 默认两次检索，再用一次普通对话汇总。没有指定模型名单时，两次检索可能使用同一个模型 |
+| 多模型独立评审 | `panel` | 普通对话默认检查“快速”和“专家”。用 `models` 指定其他名单。`synthesize: false` 可取消汇总 |
+| 执行云端工作 | `cloud` | 使用新的云电脑工作会话，不自动取回文件。要指定下载路径请用 `doubao_cloud_run` |
+| 创作图片或视频 | `image`、`video` | 一次普通对话，选对应生成技能。批量下载与归档请用 `doubao_assets` |
+
+### 确认计划后执行
+
+将以下内容保存为 UTF-8 文件 `task.json`，运行 `doubao-client-mcp --managed-background --call doubao_smart --args-file task.json`。示例显式使用云电脑工作模式，需先确认操作权限，并按工作模式下 `doubao_models` 的当前名单替换模型全名。两次独立回答和一次普通对话汇总均可能消耗额度。
+
+```json
+{
+  "action": "run",
+  "request_id": "review-001",
+  "question": "请两个模型分别评估把月报改为周报的利弊",
+  "mode": "work",
+  "env": "cloud",
+  "models": ["豆包 2.1 Lite", "DeepSeek V4.1 Flash"],
+  "max_calls": 3,
+  "timeout": 600
+}
+```
+
+- `run` 需要非空 `request_id`。默认每个方案最多 1 次提问。`max_calls` 包括汇总，超过预算整项不发。它不计金额、令牌、生成次数或客户端内部操作。`timeout` 是本轮调度秒数，包含排队。已经开始的操作可能稍后返回。
+- 默认新建普通对话，云电脑任务使用工作模式。显式指定 `mode: "work"` 可能执行操作，`env` 可选择 `cloud` 或 `local`，省略时沿用当前工作环境。图片和视频技能使用普通对话。
+- 部分版本的“专家”带有“即将升级到工作模式”提示。这类入口会被过滤，不会自动切换工作模式。智能评审在第一次提问前核对同一模式的名单。若普通对话缺少第二个模型，可明确选择工作模式并给出可用的 `models`。汇总始终在普通对话进行。
+- 菜单有名称不代表账号有使用权限。模型弹出订阅提示时，本次选模停止，已发出的其他任务仍保留回执。工作环境的“本地运行”和“云端运行”分别对应 `local` 和 `cloud`。发送前会再次核对指定的环境。
+- 自动选择推理、编程、附件或联网策略时，如果普通对话只剩“快速”，`plan.allow_fast_fallback` 会标明允许改用快速回答。实际使用时查看 `warning`、`results[0].model` 和 `results[0].routing.resolved_strategy`。手动指定意图、模型或策略时不会做这种替换。
+- 自动判断时用 `allow` 列出可选操作，例如 `["web"]` 允许选择联网及多路联网调研，另可选 `cloud`、`image`、`video`。显式指定 `intent` 并执行即选择该操作。`allow` 只约束本工具的选择，不能禁用客户端已有的联网能力或限制豆包对问题的理解。
+- 多模型加联网会推荐多路调研。无法合并的操作、缺少必要附件或授权、模型数量不符时查看 `plan.issues`。汇总会把问题和各回答节选再次发送给豆包。请自行核验外部来源。
+- 查看 `results` 内的任务号和结果，汇总在 `synthesis`。重新执行时使用原请求号和相同任务参数，可调整等待时间。不同意图共用 `smart/<请求号>` 队列，改换问题、模型或执行流程会被拒绝。时间用尽时沿用原请求续跑。遇 `send_unknown` 先核对原会话，避免重发。忘记队列会解除防重复保护。
+
 ## 任务如何恢复
 
 发送前记录会话和已有消息，发送后只接受能关联到本次提问的回答。相同实例、相同请求号和相同任务参数会返回已有任务，更换问题时需要新请求号。没有请求号的重复调用可能产生新消息。
@@ -189,7 +235,7 @@ doubao-client-mcp --background-desktop --call doubao_panel --args-file args.json
 
 ### 让两个模型独立回答
 
-`doubao_panel` 为每个模型开一个新会话，按顺序收齐回答，再开一个普通对话汇总。先用 `doubao_models` 核对当前模式的完整名称。示例会发三次提问。
+`doubao_panel` 为每个模型开一个新会话，按顺序收齐回答，再开一个普通对话汇总。先用 `doubao_models` 核对当前模式的完整名称。下例仅适用于普通对话仍提供这两个独立模型的客户端，共发三次提问。
 
 ```json
 {
@@ -255,14 +301,14 @@ doubao-client-mcp --background-desktop --call doubao_panel --args-file args.json
 - 用 `doubao_queue` 的 `get` 和返回的 `queue_request_id` 可查看派发记录。流程不额外保存待发问题。遗忘主队列会连带清除汇总队列和下载进度，保留任务回执和文件。再用原请求号会重新派发。
 - `doubao_assets` 和 `doubao_cloud_run` 要求 `dest` 为本机绝对目录。产物按 `类型/队列号/四位序号` 分开存放，`manifest.json` 记录文件名、大小和 SHA-256。`downloads` 逐项列出结果，`artifacts` 列出文件。重试时会核对已有清单和文件，发生变动时保留现场。请先核实来源和内容再打开文件。
 
-## 33 个工具
+## 34 个工具
 
 | 用途 | 工具 |
 | --- | --- |
 | 启动和诊断 | `doubao_launch`、`doubao_status`、`doubao_doctor`、`doubao_background_status` |
 | 多模型、调研与批量交付 | `doubao_panel`、`doubao_research`、`doubao_assets`、`doubao_cloud_run` |
 | 对话、附件、续等与回答选项 | `doubao_ask`、`doubao_ask_file`、`doubao_wait`、`doubao_choose` |
-| 查看任务和调度 | `doubao_task`、`doubao_tasks`、`doubao_batch`、`doubao_collect`、`doubao_compare`、`doubao_queue`、`doubao_resume` |
+| 查看任务和调度 | `doubao_smart`、`doubao_task`、`doubao_tasks`、`doubao_batch`、`doubao_collect`、`doubao_compare`、`doubao_queue`、`doubao_resume` |
 | 必要时切换页面读取模型、工作台和技能 | `doubao_models`、`doubao_route`、`doubao_library`、`doubao_capabilities` |
 | 当前会话、侧栏、消息和历史 | `doubao_conversation`、`doubao_conversations`、`doubao_messages`、`doubao_search`、`doubao_export` |
 | 来源与媒体 | `doubao_sources`、`doubao_media` |

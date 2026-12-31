@@ -1,4 +1,5 @@
 """Composer-only capability selection on synthetic controls. No real client."""
+import json
 import os
 from pathlib import Path
 import sys
@@ -7,7 +8,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from doubao_client_mcp import capabilities as caps
-from doubao_client_mcp.cdp_client import CDPError, CancelledError
+from doubao_client_mcp.cdp_client import CDPError, CancelledError, DoubaoCDP
 
 
 def item(name, x, checked=None, disabled=False):
@@ -277,8 +278,58 @@ class Browser(unittest.TestCase):
                     </div>""")
                 self.assertEqual(caps.list_capabilities(db)["skill"]["available"], ["帮我写作"])
                 self.assertEqual(caps.select_capabilities(db, skill="帮我写作"), {"skill": "帮我写作"})
+                self.check_environments(page)
             finally:
                 browser.close()
+
+    def check_environments(self, page):
+        # Exercise the same control detector during selection and in the
+        # atomic send check. Neither the page nor the fixture can reach a client.
+        page.goto("https://fixture.invalid/chat")
+        page.set_content("""
+          <button aria-haspopup=menu>云端运行</button>
+          <div data-testid=chat_input>
+            <div data-testid=config-action-toolbar>
+              <button aria-haspopup=menu>项目</button>
+              <button id=run aria-haspopup=menu aria-controls=options aria-expanded=false
+               onclick="options.hidden=false; this.setAttribute('aria-expanded','true')">本地运行</button>
+            </div>
+            <div data-testid=chat_input_input contenteditable=true>测试</div>
+            <button data-testid=chat_input_send_button onclick="window.sent=true">发送</button>
+          </div>
+          <div role=menuitem>云端运行</div>
+          <div id=options role=menu hidden>
+            <div role=menuitem>云端运行示例</div>
+            <div role=menuitem onclick="run.textContent='云端运行'; options.hidden=true;
+              run.setAttribute('aria-expanded','false')">在云端运行<br>说明</div>
+          </div>""")
+        db = DoubaoCDP()
+        db.ws = object()
+        db.ev = lambda expr, **kw: page.evaluate(expr)
+
+        def dispatch(name, event, **kw):
+            self.assertEqual(name, "Input.dispatchMouseEvent")
+            if event["type"] == "mouseReleased":
+                page.mouse.click(event["x"], event["y"])
+
+        db._call = dispatch
+        self.assertEqual(db.current_env(), "本地电脑")
+        self.assertTrue(db.set_env("cloud")["changed"])
+        self.assertEqual(db.current_env(), "云电脑")
+        self.assertFalse(db.set_env("云端运行")["changed"])
+        page.focus("[contenteditable=true]")
+        send = db._SEND_JS.replace("__ARGS__", json.dumps(dict(
+            question="测试", cid="", skill="", model="", env="云电脑", files=[])))
+        page.evaluate("run.textContent='本地运行'")
+        self.assertEqual(page.evaluate(send), "settings_changed")
+        self.assertFalse(page.evaluate("!!window.sent"))
+        page.evaluate("run.textContent='云端运行'")
+        self.assertEqual(page.evaluate(send), "clicked")
+        self.assertTrue(page.evaluate("!!window.sent"))
+        page.evaluate("run.insertAdjacentHTML('afterend','<button aria-haspopup=menu>本地运行</button>')")
+        self.assertEqual(db.current_env(), "")
+        page.set_content('<button data-testid="chat_input_action_mode">云电脑</button>')
+        self.assertEqual(db.current_env(), "云电脑")
 
 
 if __name__ == "__main__":

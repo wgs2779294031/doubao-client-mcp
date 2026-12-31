@@ -555,6 +555,19 @@ class Turns(unittest.TestCase):
         with self.assertRaises(cc.SendUnknown):
             db.ask("继续", timeout=5)
 
+    def test_environment_waits_for_work_toolbar_without_double_click(self):
+        db = self.db
+        db.current_env = Mock(side_effect=["", "本地电脑", "本地电脑", "云电脑"])
+        db._click_rect = Mock(return_value=True)
+        db._dismiss_model_overlay = Mock(return_value=False)
+        self.assertEqual(db.set_env("cloud"), {"env": "云电脑", "changed": True, "before": "本地电脑"})
+        self.assertEqual(db._click_rect.call_count, 2)
+        db._click_rect.reset_mock()
+        db.current_env = Mock(return_value="")
+        with self.assertRaisesRegex(cc.CDPError, "环境控件"):
+            db.set_env("local", timeout=1)
+        db._click_rect.assert_not_called()
+
     def test_model_selection_prefers_exact_name_and_rejects_ambiguity(self):
         db = self.db
         db.current_model = Mock(return_value="Kimi K3.1 Pro 高速 最高")
